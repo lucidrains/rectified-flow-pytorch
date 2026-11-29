@@ -95,7 +95,10 @@ class NanoFlow(Module):
 
         delta = (1. / steps) * (-1. if reverse else 1.)
 
-        state = self.normalize_data_fn(init) if reverse else init
+        normalize_fn = self.normalizer.normalize if exists(self.normalizer) else self.normalize_data_fn
+        unnormalize_fn = self.normalizer.denormalize if exists(self.normalizer) else self.unnormalize_data_fn
+
+        state = normalize_fn(init) if reverse else init
 
         for time in times:
             time = time.expand(batch_size)
@@ -112,7 +115,7 @@ class NanoFlow(Module):
             for _ in range(reverse_fixed_point_steps):
                 state = target + delta * self.predict_flow(state, time, eps = eps, **time_kwarg, **kwargs)
 
-        out = state if reverse else self.unnormalize_data_fn(state)
+        out = state if reverse else unnormalize_fn(state)
 
         if not return_noise:
             return out

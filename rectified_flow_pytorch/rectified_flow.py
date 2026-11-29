@@ -120,8 +120,8 @@ class PseudoHuberLossWithLPIPS(Module):
         return time_weighted_loss.mean()
 
 class MSELoss(Module):
-    def forward(self, pred, target, **kwargs):
-        return F.mse_loss(pred, target)
+    def forward(self, pred, target, reduction = 'mean', **kwargs):
+        return F.mse_loss(pred, target, reduction = reduction)
 
 class MeanVarianceNetLoss(Module):
     def forward(self, pred, target, **kwargs):
@@ -308,12 +308,12 @@ class RectifiedFlow(Module):
 
         time_kwarg = self.time_cond_kwarg
 
+        times = rearrange(times, '... -> (...)')
+
+        if times.numel() == 1:
+            times = repeat(times, '1 -> b', b = batch)
+
         if exists(time_kwarg):
-            times = rearrange(times, '... -> (...)')
-
-            if times.numel() == 1:
-                times = repeat(times, '1 -> b', b = batch)
-
             model_kwargs.update(**{time_kwarg: times})
 
         output = self.model(noised, **model_kwargs)
@@ -420,7 +420,9 @@ class RectifiedFlow(Module):
         # start with random gaussian noise or image
 
         init = image if reverse else default(noise, torch.randn((batch_size, *data_shape), device = self.device))
-        init = self.data_normalize_fn(init) if reverse else init
+        normalize_fn = self.normalizer.normalize if exists(self.normalizer) else self.data_normalize_fn
+        unnormalize_fn = self.normalizer.denormalize if exists(self.normalizer) else self.data_unnormalize_fn
+        init = normalize_fn(init) if reverse else init
 
         # time steps
 
@@ -439,13 +441,14 @@ class RectifiedFlow(Module):
 
         # reverse sampling returns a normalized latent, forward sampling returns data
 
-        return sampled_data if reverse else self.data_unnormalize_fn(sampled_data)
+        return sampled_data if reverse else unnormalize_fn(sampled_data)
 
     def forward(
         self,
         data,
         noise: Tensor | None = None,
         times: Tensor | None = None,
+        loss_weight: Tensor | None = None,
         return_loss_breakdown = False,
         **model_kwargs
     ):
@@ -541,7 +544,10 @@ class RectifiedFlow(Module):
 
         # losses
 
-        main_loss = self.loss_fn(pred, target, pred_data = pred_data, times = times, data = data)
+        if exists(loss_weight):
+            main_loss = (self.loss_fn(pred, target, reduction = 'none', pred_data = pred_data, times = times, data = data) * loss_weight).mean()
+        else:
+            main_loss = self.loss_fn(pred, target, pred_data = pred_data, times = times, data = data)
 
         consistency_loss = data_match_loss = velocity_match_loss = 0.
 

@@ -36,3 +36,5 @@ from rectified_flow_pytorch.lap_flow import LapFlow, LapFlowDiT
 from rectified_flow_pytorch.xm_wrapper import XMWrapper
 
 from rectified_flow_pytorch.xm_refinement_wrapper import XMRefinementWrapper, XMRefinementInfo
+
+from rectified_flow_pytorch.patch_zscore import PatchZScore, PatchZScoreFlow

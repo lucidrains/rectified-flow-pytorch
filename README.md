@@ -521,3 +521,15 @@ $ python train_oxford.py
     url       = {https://openreview.net/forum?id=ZOtOq7hxJP}
 }
 ```
+
+```bibtex
+@misc{duan2026directionscaledecomposition,
+    title   = {Direction-Scale Decomposition in Action Representation: Rethinking What to Tokenize for Vision-Language-Action Models},
+    author  = {Yufei Duan and Hang Yin and Alberta Longhini and Chao Tang and Danica Kragic},
+    year    = {2026},
+    eprint  = {2609.28865},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url     = {https://arxiv.org/abs/2609.28865}
+}
+```
