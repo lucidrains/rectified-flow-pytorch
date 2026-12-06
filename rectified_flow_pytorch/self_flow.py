@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-import math
 from collections import namedtuple
 
 import torch
-from torch import pi, nn, tensor
+from torch import nn, tensor
 from torch.nn import Module
 import torch.nn.functional as F
 
 from einops import rearrange, repeat
 
 from ema_pytorch import EMA
+from torch_einops_utils import clamp, temp_eval, pad_right_ndim_to
+from torch_einops_utils.device import module_device
+
 from rectified_flow_pytorch.fit import FiT
 
 # constants
@@ -28,14 +30,11 @@ def default(v, d):
 def identity(t):
     return t
 
-def append_dims(tensor, num_dims):
-    return tensor.reshape(*tensor.shape, *((1,) * num_dims))
-
 # logit normal for sampling timesteps
 
-def logit_normal_schedule(t, loc = 0.0, scale = 1.0):
-    logits = torch.logit(t, eps = 1e-5)
-    return 1. - torch.sigmoid(logits * scale + loc) # sticking with 0 -> 1 convention of noise to data
+def logit_normal_schedule(shape, device = None, loc = 0.0, scale = 1.0):
+    normal = torch.randn(shape, device = device)
+    return 1. - torch.sigmoid(normal * scale + loc) # sticking with 0 -> 1 convention of noise to data
 
 # default representation loss
 
@@ -62,23 +61,29 @@ class SelfFlow(Module):
         max_timesteps = 100,
         loss_fn = F.mse_loss,
         repr_loss_fn = cosine_sim_loss,
-        repr_loss_weight = 1.0,
-        mask_ratio = 0.5,
+        repr_loss_weight = 0.8,
+        mask_ratio = 0.25,
         num_patches: int | None = None,
-        student_align_layer = -2,
-        teacher_align_layer = -1,
+        student_align_layer: float = 0.3,
+        teacher_align_layer: float = 0.7,
         schedule_fn = logit_normal_schedule,
         eps = 1e-5,
-        ema_kwargs = dict(
-            beta = 0.999,
-            update_every = 1
-        )
+        ema_kwargs: dict = dict()
     ):
         super().__init__()
         assert isinstance(model, FiT), "SelfFlow must receive a FiT instance for now."
         self.model = model
 
-        self.teacher_model = default(teacher_model, EMA(model, **ema_kwargs))
+        if not exists(teacher_model):
+            ema_kwargs = dict(
+                beta = 0.999,
+                update_every = 1,
+                include_online_model = False
+            ) | ema_kwargs
+
+            teacher_model = EMA(model, **ema_kwargs)
+
+        self.teacher_model = teacher_model
         assert isinstance(self.teacher_model, EMA), 'teacher model must be an instance of EMA'
 
         self.times_cond_kwarg = times_cond_kwarg
@@ -90,6 +95,7 @@ class SelfFlow(Module):
         self.predict_clean = predict_clean
         self.max_timesteps = max_timesteps
 
+        assert 0. <= mask_ratio <= 1.
         self.mask_ratio = mask_ratio
         self.num_patches = num_patches
 
@@ -97,8 +103,13 @@ class SelfFlow(Module):
 
         self.eps = eps
 
-        self.student_align_layer = student_align_layer
-        self.teacher_align_layer = teacher_align_layer
+        assert 0. < student_align_layer < teacher_align_layer <= 1.
+
+        depth = model.depth
+        assert depth >= 2, 'model depth must be at least 2'
+
+        self.student_align_layer = clamp(round(student_align_layer * depth) - 1, 0, depth - 2)
+        self.teacher_align_layer = clamp(round(teacher_align_layer * depth) - 1, self.student_align_layer + 1, depth - 1)
 
         # prediction head for representation alignment
 
@@ -122,6 +133,7 @@ class SelfFlow(Module):
         self.teacher_model.update()
 
     @torch.no_grad()
+    @temp_eval
     def sample(
         self,
         steps = 16,
@@ -141,7 +153,7 @@ class SelfFlow(Module):
         data_shape = default(data_shape, self.data_shape)
         assert exists(data_shape), 'shape of the data must be passed in, or set at init or during training'
 
-        device = next(self.model.parameters()).device
+        device = module_device(self.model)
 
         noise = torch.randn((batch_size, *data_shape), device = device)
         times = torch.linspace(0., 1., steps + 1, device = device)[:-1]
@@ -151,7 +163,7 @@ class SelfFlow(Module):
 
         for t in times:
             t = repeat(t, '-> b', b = batch_size)
-            padded_t = append_dims(t, x.ndim - 1)
+            padded_t = pad_right_ndim_to(t, x.ndim)
             time_kwarg = {self.times_cond_kwarg: t} if exists(self.times_cond_kwarg) else dict()
 
             model_output = selected_model(x, **time_kwarg, **kwargs)
@@ -188,8 +200,8 @@ class SelfFlow(Module):
 
         # times
 
-        teacher_time = self.schedule_fn(torch.rand(batch, device = device))
-        student_time = self.schedule_fn(torch.rand(batch, device = device))
+        teacher_time = self.schedule_fn((batch,), device = device)
+        student_time = self.schedule_fn((batch,), device = device)
 
         if self.predict_clean:
             teacher_time = teacher_time * (1. - self.max_timesteps ** -1)
@@ -205,7 +217,7 @@ class SelfFlow(Module):
         noise = default(noise, torch.randn_like(data))
         flow = data - noise
 
-        # Dual-Timestep Scheduling (Eq. 6 & 7) adapted for 0=noise, 1=data.
+        # Dual-Timestep Scheduling (Eq. 4 & 5) adapted for 0=noise, 1=data.
 
         teacher_time_patch = repeat(teacher_time, 'b -> b h w', h = grid_height, w = grid_width)
         student_time_patch = repeat(student_time, 'b -> b h w', h = grid_height, w = grid_width)
@@ -247,13 +259,11 @@ class SelfFlow(Module):
         repr_loss = self.zero
 
         if self.has_repr_loss:
-            self.teacher_model.eval()
-
-            with torch.no_grad():
+            with torch.no_grad(), temp_eval(self.teacher_model.ema_model):
 
                 time_kwarg_teacher = {self.times_cond_kwarg: times_clean_teacher} if exists(self.times_cond_kwarg) else dict()
 
-                times_clean_teacher_padded = append_dims(times_clean_teacher, data.ndim - 1)
+                times_clean_teacher_padded = pad_right_ndim_to(times_clean_teacher, data.ndim)
 
                 teacher_input = noise.lerp(data, times_clean_teacher_padded)
 

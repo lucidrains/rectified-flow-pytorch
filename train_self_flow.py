@@ -63,7 +63,9 @@ def train(
 
     self_flow = SelfFlow(
         model = model,
-        predict_clean = predict_clean
+        predict_clean = predict_clean,
+        normalize_data_fn = lambda t: t * 2. - 1.,
+        unnormalize_data_fn = lambda t: (t + 1.) * 0.5,
     )
 
     flowers_dataset = OxfordFlowersDataset(

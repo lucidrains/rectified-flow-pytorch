@@ -26,12 +26,14 @@ def divisible_by(num, den):
 # time conditioning
 
 class SinusoidalPosEmb(Module):
-    def __init__(self, dim, theta = 10000):
+    def __init__(self, dim, theta = 10000, scale = 1000.):
         super().__init__()
         self.dim = dim
         self.theta = theta
+        self.scale = scale
 
     def forward(self, x):
+        x = x * self.scale
         half_dim = self.dim // 2
         emb = math.log(self.theta) / (half_dim - 1)
         emb = torch.exp(torch.arange(half_dim, device = x.device) * -emb)
@@ -79,6 +81,7 @@ class FiT(Module):
         self.dim = dim
         self.channels = channels
         self.patch_size = patch_size
+        self.depth = depth
 
         patch_dim = channels * patch_size ** 2
 
@@ -181,4 +184,5 @@ class FiT(Module):
         if not return_hiddens:
             return out
 
-        return out, intermediates.hiddens
+        hiddens = [*intermediates.hiddens[1:], intermediates.layer_hiddens[-1]]
+        return out, hiddens
