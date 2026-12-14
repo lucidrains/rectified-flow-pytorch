@@ -14,6 +14,7 @@
 #   "mean-conc-beta",
 #   "accelerate",
 #   "moviepy",
+#   "rectified-flow-pytorch",
 #   "torch-einops-utils",
 #   "x-ppo",
 # ]
@@ -59,6 +60,8 @@ from hl_gauss_pytorch import HLGaussLoss
 from hyper_connections import HyperConnections
 
 from x_ppo import calc_gae
+
+from rectified_flow_pytorch import sample_antithetic_noise
 
 from torch_einops_utils import batched_index_select
 
@@ -399,6 +402,7 @@ class PPO(Module):
         ema_decay,
         advantage_offset_constant = 0.,
         num_noise_monte_carlo = 4,
+        antithetic_noise = True,
         entropy_coef = 0.01,
         xm_temperature = 0.05,
         eps = 1e-6,
@@ -433,6 +437,7 @@ class PPO(Module):
         self.critic = Critic(state_dim, num_actions, critic_hidden_dim, dim_pred = critic_pred_num_bins)
 
         self.num_noise_monte_carlo = num_noise_monte_carlo
+        self.antithetic_noise = antithetic_noise
 
         self.critic_hl_gauss_loss = HLGaussLoss(
             min_value = reward_range[0],
@@ -583,7 +588,11 @@ class PPO(Module):
                     expanded_advs = repeat(advs, 'b ... -> (b n) ...', n = n_mc)
                     expanded_masks = repeat(masks, 'b ... -> (b n) ...', n = n_mc)
 
-                    noise = self.actor.sample_noise(expanded_actions.shape, device = device)
+                    if self.antithetic_noise:
+                        noise = sample_antithetic_noise(batch, n_mc, actions.shape[1:], device = device)
+                        noise = rearrange(noise, 'b n ... -> (b n) ...')
+                    else:
+                        noise = self.actor.sample_noise(expanded_actions.shape, device = device)
 
                     actor_kwargs = dict(state = expanded_states, noise = noise, times = times)
 
@@ -677,6 +686,7 @@ def main(
     unimodal = True,
     reward_range = None,
     num_noise_monte_carlo = 4,
+    antithetic_noise = True,
     xm_temperature = 0.05,
 ):
     accelerator = Accelerator(cpu = cpu)
@@ -735,6 +745,7 @@ def main(
         advantage_offset_constant,
         eps = eps,
         num_noise_monte_carlo = num_noise_monte_carlo,
+        antithetic_noise = antithetic_noise,
         chunk_size = chunk_size,
         reward_range = reward_range,
         bounds = bounds,

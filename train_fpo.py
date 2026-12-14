@@ -11,6 +11,7 @@
 #   "mean-conc-beta",
 #   "moviepy",
 #   "numpy",
+#   "rectified-flow-pytorch",
 #   "torch",
 #   "tqdm",
 #   "x-ppo"
@@ -28,6 +29,9 @@
 
 # ReFPO - Reflow Regularization for Flow Matching Policy Gradients
 # Wang et al. https://arxiv.org/abs/2606.21086
+
+# Antithetic Noise in Diffusion Models
+# Jia et al. https://arxiv.org/abs/2506.06185
 
 from __future__ import annotations
 
@@ -47,6 +51,7 @@ from ema_pytorch import EMA
 from hl_gauss_pytorch import HLGaussLoss
 from hyper_connections import HyperConnections
 from mean_conc_beta import Beta
+from rectified_flow_pytorch import sample_antithetic_noise
 from torch import cat, nn, stack, tensor
 from torch.distributions import Beta as TorchBeta, kl_divergence
 from torch.nn import Module, ModuleList
@@ -312,6 +317,7 @@ class PPO(Module):
         ),
         reward_range = (-300., 300.),
         num_noise_monte_carlo = 8,
+        antithetic_noise = True,
         loss_diff_clamp_value = 4.,
         kl_threshold = 0.05,
         reflow_weight = 0.04,
@@ -332,6 +338,7 @@ class PPO(Module):
         self.critic = Critic(state_dim, num_actions, critic_hidden_dim, dim_pred = critic_pred_num_bins)
 
         self.num_noise_monte_carlo = num_noise_monte_carlo
+        self.antithetic_noise = antithetic_noise
         self.loss_diff_clamp_value = loss_diff_clamp_value
         self.kl_threshold = kl_threshold
         self.reflow_weight = reflow_weight
@@ -415,8 +422,11 @@ class PPO(Module):
         n_mc = self.num_noise_monte_carlo
         clamp_value = self.loss_diff_clamp_value
 
-        mc_times = torch.rand((num_samples, n_mc), device = device) * self.actor.max_time
-        mc_noise = torch.randn((num_samples, n_mc, actions.shape[-1]), device = device)
+        if self.antithetic_noise:
+            mc_noise, mc_times = sample_antithetic_noise(num_samples, n_mc, actions.shape[1:], device = device, return_times = True, max_time = self.actor.max_time)
+        else:
+            mc_times = torch.rand((num_samples, n_mc), device = device) * self.actor.max_time
+            mc_noise = torch.randn((num_samples, n_mc, actions.shape[-1]), device = device)
 
         with torch.no_grad():
             old_log_probs, old_dist, _ = self.actor(
@@ -519,6 +529,7 @@ def main(
     kl_threshold = 0.05,
     reflow_weight = 0.04,
     entropy_coef = 0.01,
+    antithetic_noise = True,
     epochs = 4,
     seed = None,
     render = True,
@@ -576,6 +587,7 @@ def main(
         kl_threshold = kl_threshold,
         reflow_weight = reflow_weight,
         entropy_coef = entropy_coef,
+        antithetic_noise = antithetic_noise,
         save_path = save_path
     ).to(device)
 

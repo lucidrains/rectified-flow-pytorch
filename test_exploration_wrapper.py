@@ -10,7 +10,8 @@ from rectified_flow_pytorch import (
     LapFlow,
     LapFlowDiT,
     XMWrapper,
-    XMRefinementWrapper
+    XMRefinementWrapper,
+    sample_antithetic_noise
 )
 from rectified_flow_pytorch.xm_wrapper import exists, default
 
@@ -306,6 +307,14 @@ def test_xm_antithetic_noise():
     assert ref(data, antithetic_noise = False).ndim == 0
     ref_iid = rearrange(seen_noise.pop(), '(b k) d -> b k d', k = 4)
     assert not torch.allclose(ref_iid[:, :2], -ref_iid[:, 2:])
+
+    # standalone helper with paired timesteps
+
+    noise, times = sample_antithetic_noise(3, 5, (4,), return_times = True, max_time = 0.75)
+    assert noise.shape == (3, 5, 4) and times.shape == (3, 5)
+    assert torch.allclose(noise[:, :2], -noise[:, 3:])
+    assert torch.allclose(times[:, :2], times[:, 3:])
+    assert (times >= 0.).all() and (times <= 0.75).all()
 
 @pytest.mark.parametrize('antithetic_noise', (True, False))
 def test_xm_antithetic_e2e(antithetic_noise):

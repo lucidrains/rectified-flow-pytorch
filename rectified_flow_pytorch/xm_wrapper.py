@@ -26,10 +26,26 @@ def batch_and_first_tensor(args, kwargs):
     first_tensor = next(t for t in leaves if is_tensor(t))
     return first_tensor.shape[0], first_tensor
 
-def sample_antithetic_noise(batch, candidates, shape, *, device, dtype = torch.float32):
+def sample_antithetic_noise(
+    batch,
+    candidates,
+    shape,
+    *,
+    device = None,
+    dtype = torch.float32,
+    return_times = False,
+    max_time = 1.
+):
     half = (candidates + 1) // 2
     noise = torch.randn((batch, half, *shape), device = device, dtype = dtype)
-    return cat((noise, -noise), dim = 1)[:, :candidates]
+    noise = cat((noise, -noise), dim = 1)[:, :candidates]
+
+    if not return_times:
+        return noise
+
+    times = torch.rand((batch, half), device = device, dtype = dtype) * max_time
+    times = cat((times, times), dim = 1)[:, :candidates]
+    return noise, times
 
 # xm wrapper
 
