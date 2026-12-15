@@ -162,6 +162,10 @@ class WelfordNormalizer(Module):
     # normalization
 
     def _stats(self, device, dtype):
+        # Both the running moments and the centered data can exceed the range of float16.
+        if dtype in (torch.float16, torch.bfloat16):
+            dtype = torch.promote_types(self.mean.dtype, torch.float32)
+
         mean = self.mean.to(device = device, dtype = dtype)
         m2 = self.m2.to(device = device, dtype = dtype)
         count = self.count.to(device = device, dtype = dtype)
@@ -177,10 +181,19 @@ class WelfordNormalizer(Module):
 
     def normalize(self, data: Tensor):
         mean, std = self._stats(data.device, data.dtype)
+
+        # A change in dtype creates a fresh working tensor.
+        if data.dtype != mean.dtype:
+            return data.to(mean).sub_(mean).div_(std).to(data)
+
         return (data - mean) / std
 
     def denormalize(self, data: Tensor):
         mean, std = self._stats(data.device, data.dtype)
+
+        if data.dtype != mean.dtype:
+            return data.to(mean).mul_(std).add_(mean).to(data)
+
         return data * std + mean
 
     def forward(self, data: Tensor, update: bool | None = None):
