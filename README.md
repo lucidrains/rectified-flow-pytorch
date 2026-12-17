@@ -533,3 +533,36 @@ $ python train_oxford.py
     url     = {https://arxiv.org/abs/2609.28865}
 }
 ```
+
+```bibtex
+@misc{pi062025recap,
+    title   = {$\pi^{*}_{0.6}$: a VLA That Learns From Experience},
+    author  = {Physical Intelligence and others},
+    year    = {2025},
+    eprint  = {2511.14759},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2511.14759}
+}
+```
+
+```bibtex
+@misc{pi12026actionnative,
+    title   = {$\pi_1$: Action-native pre-training for long-horizon reasoning and dexterous control},
+    author  = {Physical Intelligence},
+    year    = {2026},
+    url     = {https://www.pi.website/blog/pi1}
+}
+```
+
+```bibtex
+@misc{zhou2026qgf,
+    title   = {Test-Time Gradient Guidance of Flow Policies in Reinforcement Learning},
+    author  = {Zhiyuan Zhou and Andy Peng and Charles Xu and Qiyang Li and Jost Tobias Springenberg and Kevin Frans and Sergey Levine},
+    year    = {2026},
+    eprint  = {2606.11087},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2606.11087}
+}
+```
