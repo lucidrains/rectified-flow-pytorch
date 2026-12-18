@@ -1,1478 +1,693 @@
-"""
-Real-Robot 7-DoF Inverse Kinematics with Obstacle Avoidance using FlowOptimizer
-(Learning-to-Optimize via Deep Unfolded Flows, Saravanos et al., ICML 2026 Spotlight).
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "einops",
+#   "fire",
+#   "imageio",
+#   "imageio-ffmpeg",
+#   "mujoco",
+#   "mujoco-warp-lucidrains-fork[mlx]",
+#   "numpy",
+#   "pillow",
+#   "rectified-flow-pytorch",
+#   "robot-descriptions",
+#   "torch",
+#   "tqdm",
+# ]
+# ///
 
-Trains a permutation-equivariant Transformer velocity field (FlowOptimizer) via:
-  Phase 1: Simulation-free Flow Matching pre-training (Algorithm 1)
-  Phase 2: End-to-end Deep Unfolded fine-tuning (Algorithm 2)
-
-Uses exact differentiable Forward Kinematics of the real Franka Emika Panda 7-DoF robot arm
-(matching mujoco_menagerie's franka_emika_panda to <1e-6 m), benchmarks against Multi-Start Adam,
-Multi-Start GD, CEM, and Random Search on held-out 3D targets with obstacles, and renders
-photorealistic MuJoCo 3D visualizations proving that FlowOptimizer learns real-robot IK.
-
-Usage:
-    python train_ik.py
-    python train_ik.py --pretrain_steps 400 --finetune_steps 600 --render True
-"""
+# FlowOptimizer - Learning-to-Optimize via Deep Unfolded Flows (ICML 2026)
+# 7-DoF Franka Emika Panda 6-DoF IK + Obstacle Avoidance
 
 from __future__ import annotations
 
-import math
-import os
-import time
+import math, os
+from copy import deepcopy
 from pathlib import Path
 
-import fire
-import imageio.v2 as imageio
-import numpy as np
-import torch
-from torch.optim import Adam
-from torch.optim.lr_scheduler import CosineAnnealingLR
+import fire, imageio.v2 as imageio, mujoco, numpy as np
+from PIL import Image, ImageDraw, ImageFont
 from tqdm import tqdm
+
+import torch
+from torch import Tensor, nn
+from torch.nn import Module
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from rectified_flow_pytorch.flow_optimizer import FlowOptimizer
 
-# -----------------------------------------------------------------------------
-# Exact Differentiable Forward Kinematics for Real Franka Emika Panda (7-DoF)
-# Constants match mujoco_menagerie/franka_emika_panda/panda.xml to <1e-6 m
-# -----------------------------------------------------------------------------
+# constants
 
-PANDA_JOINT_LOWER = torch.tensor(
-    [-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973],
-    dtype = torch.float32
+PANDA_HOME_Q = np.array([0.0, 0.0, 0.0, -1.57079, 0.0, 1.57079, -0.7853], dtype = np.float32)
+PANDA_TCP_LOCAL = np.array([0.0, 0.0, 0.1034], dtype = np.float32)
+PANDA_KP = np.array([1000.0, 1000.0, 750.0, 750.0, 300.0, 300.0, 300.0], dtype = np.float32)
+PANDA_KV = np.array([80.0, 80.0, 60.0, 60.0, 20.0, 20.0, 20.0], dtype = np.float32)
+
+PANDA_CAPSULES = (
+    ('link2', 'col_upper_arm', [0.0, 0.0, 0.0],    [0.0, -0.316, 0.0],   0.055),
+    ('link3', 'col_elbow',     [0.0, 0.0, 0.0],    [0.0825, 0.0, 0.0],   0.055),
+    ('link4', 'col_forearm',   [0.0, 0.0, 0.0],    [-0.0825, 0.384, 0.0], 0.052),
+    ('link5', 'col_wrist1',    [0.0, 0.0, 0.0],    [0.0, 0.0, 0.08],     0.048),
+    ('link6', 'col_wrist2',    [0.0, 0.0, 0.0],    [0.088, 0.0, 0.0],    0.048),
+    ('hand',  'col_hand',      [0.0, -0.05, 0.03], [0.0, 0.05, 0.03],    0.045),
+    ('hand',  'col_fingers',   [0.0, 0.0, 0.055],  [0.0, 0.0, 0.105],    0.035),
 )
-PANDA_JOINT_UPPER = torch.tensor(
-    [ 2.8973,  1.7628,  2.8973, -0.0698,  2.8973,  3.7525,  2.8973],
-    dtype = torch.float32
-)
-PANDA_HOME_Q = torch.tensor(
-    [0.0, 0.0, 0.0, -1.57079, 0.0, 1.57079, -0.7853],
-    dtype = torch.float32
-)
 
-# Body relative translations and quaternions (w, x, y, z) from panda.xml: link1..link7, hand
-_S2 = math.sqrt(0.5)
-_PANDA_BODY_POS = torch.tensor([
-    [ 0.0,     0.0,    0.333],   # link1
-    [ 0.0,     0.0,    0.0  ],   # link2
-    [ 0.0,    -0.316,  0.0  ],   # link3
-    [ 0.0825,  0.0,    0.0  ],   # link4
-    [-0.0825,  0.384,  0.0  ],   # link5
-    [ 0.0,     0.0,    0.0  ],   # link6
-    [ 0.088,   0.0,    0.0  ],   # link7
-    [ 0.0,     0.0,    0.107],   # hand
-], dtype = torch.float32)
+# helpers
 
-_PANDA_BODY_QUAT = torch.tensor([
-    [1.0,  0.0, 0.0,  0.0],                             # link1
-    [_S2, -_S2, 0.0,  0.0],                             # link2
-    [_S2,  _S2, 0.0,  0.0],                             # link3
-    [_S2,  _S2, 0.0,  0.0],                             # link4
-    [_S2, -_S2, 0.0,  0.0],                             # link5
-    [_S2,  _S2, 0.0,  0.0],                             # link6
-    [_S2,  _S2, 0.0,  0.0],                             # link7
-    [math.cos(-math.pi / 8), 0.0, 0.0, math.sin(-math.pi / 8)],  # hand
-], dtype = torch.float32)
+def exists(v):
+    return v is not None
 
-# Fingertip pinch center (TCP) in hand frame: finger_base (0.0584) + pad center (0.045)
-_PANDA_TCP_LOCAL = torch.tensor([0.0, 0.0, 0.1034], dtype = torch.float32)
+def panda_scene_path() -> str:
+    from robot_descriptions import panda_mj_description
+    return os.path.join(os.path.dirname(panda_mj_description.MJCF_PATH), 'scene.xml')
 
-def quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
-    w, x, y, z = q.unbind(-1)
-    r00 = 1.0 - 2.0 * (y * y + z * z)
-    r01 = 2.0 * (x * y - z * w)
-    r02 = 2.0 * (x * z + y * w)
-    r10 = 2.0 * (x * y + z * w)
-    r11 = 1.0 - 2.0 * (x * x + z * z)
-    r12 = 2.0 * (y * z - x * w)
-    r20 = 2.0 * (x * z - y * w)
-    r21 = 2.0 * (y * z + x * w)
-    r22 = 1.0 - 2.0 * (x * x + y * y)
-    return torch.stack([
-        torch.stack([r00, r01, r02], dim = -1),
-        torch.stack([r10, r11, r12], dim = -1),
-        torch.stack([r20, r21, r22], dim = -1),
-    ], dim = -2)
+def rotmat_to_quat(R: np.ndarray) -> np.ndarray:
+    q = np.zeros(4, dtype = np.float64)
+    mujoco.mju_mat2Quat(q, np.ascontiguousarray(R, dtype = np.float64).reshape(9))
+    return q
+
+def rotation_deg(R1: Tensor, R2: Tensor) -> Tensor:
+    cos_t = (((R1 * R2).sum(dim = (-1, -2)) - 1.0) * 0.5).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+    return torch.rad2deg(torch.acos(cos_t))
+
+def capsule_sphere_clr(cap_a: Tensor, cap_b: Tensor, cap_r: Tensor, obs_c: Tensor, obs_r: Tensor) -> Tensor:
+    a, b, o = cap_a.unsqueeze(-2), cap_b.unsqueeze(-2), obs_c.unsqueeze(-3)
+    ab = b - a
+    t = (((o - a) * ab).sum(dim = -1) / (ab * ab).sum(dim = -1).clamp(min = 1e-8)).clamp(0.0, 1.0)
+    dist = torch.sqrt(((a + t.unsqueeze(-1) * ab - o) ** 2).sum(dim = -1) + 1e-9)
+    return dist - (cap_r.view(*([1] * (dist.ndim - 2)), -1, 1) + obs_r.unsqueeze(-2))
+
+def floor_clr(cap_a: Tensor, cap_b: Tensor, cap_r: Tensor) -> Tensor:
+    return torch.minimum(cap_a[..., 2], cap_b[..., 2]) - cap_r.view(*([1] * (cap_a.ndim - 2)), -1)
+
+# mujoco warp franka panda
+
+def build_panda_model(num_obstacles: int = 2, timestep: float = 0.002) -> mujoco.MjModel:
+    spec = mujoco.MjSpec.from_file(panda_scene_path())
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_EULER
+    spec.option.cone = mujoco.mjtCone.mjCONE_PYRAMIDAL
+    spec.option.timestep = timestep
+
+    for a in list(spec.actuators):
+        if a.trntype == mujoco.mjtTrn.mjTRN_TENDON:
+            spec.delete(a)
+    for item in (*spec.tendons, *spec.equalities, *spec.keys):
+        spec.delete(item)
+    for b in spec.bodies:
+        b.gravcomp = 0.0
+    for i, a in enumerate(spec.actuators[:7]):
+        a.gainprm[0], a.biasprm[1], a.biasprm[2] = float(PANDA_KP[i]), float(-PANDA_KP[i]), float(-PANDA_KV[i])
+
+    for fj in ('finger_joint1', 'finger_joint2'):
+        act = spec.add_actuator(name = f'act_{fj}', target = fj, trntype = mujoco.mjtTrn.mjTRN_JOINT)
+        act.gaintype, act.biastype = mujoco.mjtGain.mjGAIN_FIXED, mujoco.mjtBias.mjBIAS_AFFINE
+        act.gainprm[0], act.biasprm[1], act.biasprm[2] = 350.0, -350.0, -10.0
+        act.ctrllimited, act.ctrlrange = True, [0.0, 0.04]
+        act.forcelimited, act.forcerange = True, [-200.0, 200.0]
+
+    for g in spec.geoms:
+        g.contype = g.conaffinity = 1 if g.name == 'floor' else 0
+    for bname, gname, p1, p2, rad in PANDA_CAPSULES:
+        spec.body(bname).add_geom(name = gname, type = mujoco.mjtGeom.mjGEOM_CAPSULE, size = [rad, 0, 0], fromto = p1 + p2, contype = 2, conaffinity = 1, group = 3)
+    for j in range(num_obstacles):
+        spec.worldbody.add_geom(name = f'obstacle_{j}', type = mujoco.mjtGeom.mjGEOM_SPHERE, pos = [0, 0, 5.0 + j], size = [0.08, 0, 0], contype = 1, conaffinity = 2)
+
+    spec.body('hand').add_site(name = 'tcp', pos = PANDA_TCP_LOCAL.tolist())
+    return spec.compile()
 
 
-class FrankaPandaKinematics(torch.nn.Module):
-    """Batched differentiable PyTorch forward kinematics for the real Franka Emika Panda 7-DoF arm."""
-    def __init__(self):
+class _MuJoCoWarpFK(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q: Tensor, kin: 'MuJoCoWarpPanda'):
+        shape = q.shape[:-1]
+        p_tcp, R_h, cap_a, cap_b, cdof, scom = kin.eval_fk_np(q.detach().reshape(-1, 7).cpu().numpy().astype(np.float32))
+        ctx.kin, ctx.saved_np = kin, (p_tcp, R_h, cap_a, cap_b, cdof, scom, shape)
+        return tuple(torch.from_numpy(x).to(q.device, q.dtype).reshape(*shape, *s) for x, s in ((p_tcp, (3,)), (R_h, (3, 3)), (cap_a, (kin.num_caps, 3)), (cap_b, (kin.num_caps, 3))))
+
+    @staticmethod
+    def backward(ctx, g_tcp, g_R, g_a, g_b):
+        kin = ctx.kin
+        p_tcp, R_h, cap_a, cap_b, cdof, scom, shape = ctx.saved_np
+        N, ang, lin = p_tcp.shape[0], cdof[:, :, :3], cdof[:, :, 3:]
+        grad_q = np.zeros((N, 7), np.float32)
+        ref = next(g for g in (g_tcp, g_R, g_a, g_b) if exists(g))
+
+        if exists(g_tcp):
+            g = g_tcp.detach().reshape(N, 3).cpu().numpy().astype(np.float32)
+            grad_q += np.einsum('ni,nji->nj', g, lin + np.cross(ang, (p_tcp - scom[:, kin.hand_root])[:, None, :])) * kin.hand_anc
+        if exists(g_R):
+            A = np.einsum('nik,njk->nij', g_R.detach().reshape(N, 3, 3).cpu().numpy().astype(np.float32), R_h)
+            tau = np.stack([A[:, 2, 1] - A[:, 1, 2], A[:, 0, 2] - A[:, 2, 0], A[:, 1, 0] - A[:, 0, 1]], axis = -1)
+            grad_q += np.einsum('ni,nji->nj', tau, ang) * kin.hand_anc
+        for g_end, pts in ((g_a, cap_a), (g_b, cap_b)):
+            if exists(g_end):
+                gp = g_end.detach().reshape(N, kin.num_caps, 3).cpu().numpy().astype(np.float32)
+                torq = np.cross(pts - scom[:, kin.cap_roots], gp)
+                grad_q += np.einsum('nji,nji->nj', np.einsum('ngi,gj->nji', gp, kin.cap_anc), lin) + np.einsum('nji,nji->nj', np.einsum('ngi,gj->nji', torq, kin.cap_anc), ang)
+
+        return torch.from_numpy(grad_q).to(ref.device, ref.dtype).reshape(*shape, 7), None
+
+
+class MuJoCoWarpPanda(Module):
+    def __init__(self, num_obstacles: int = 2, engine_worlds: int = 960):
         super().__init__()
-        self.register_buffer('body_pos', _PANDA_BODY_POS)
-        self.register_buffer('body_rot', quat_to_rotmat(_PANDA_BODY_QUAT))
-        self.register_buffer('tcp_local', _PANDA_TCP_LOCAL)
-        self.register_buffer('q_low', PANDA_JOINT_LOWER)
-        self.register_buffer('q_high', PANDA_JOINT_UPPER)
-        self.register_buffer('q_home', PANDA_HOME_Q)
+        self.engine_worlds = engine_worlds
+        self.mjm = build_panda_model(num_obstacles = num_obstacles)
 
-        # Link pairs along the moving arm used for obstacle collision discretization
-        # Indices into [link1(0), link2(1), link3(2), link4(3), link5(4), link6(5), link7(6), hand(7), tcp(8)]
-        self.link_segments = [
-            (1, 2, 3),  # upper arm (link2 -> link3)
-            (2, 3, 2),  # elbow offset (link3 -> link4)
-            (3, 4, 4),  # forearm (link4 -> link5)
-            (4, 6, 2),  # wrist (link5 -> link7)
-            (6, 7, 2),  # flange -> hand
-            (7, 8, 2),  # hand -> fingertips
-        ]
+        try:
+            import mlx.core as mx
+            from mujoco_warp.mps import BatchedEngine
+            self.backend, self._mx = 'mps', mx
+            self.eng = BatchedEngine(self.mjm, nworld = engine_worlds)
+            anc = self.eng.rig.body_isdofancestor[:, :7].astype(np.float32)
+        except Exception:
+            import mujoco_warp as mjw, warp as wp
+            self.backend, self._mjw, self._wp = 'warp', mjw, wp
+            self.m_warp, self.d_warp = mjw.put_model(self.mjm), mjw.make_data(self.mjm, nworld = engine_worlds)
+            anc = self.m_warp.body_isdofancestor.numpy()[:, :7].astype(np.float32)
 
-    def forward(self, q: torch.Tensor):
-        """
-        Args:
-            q: (..., 7) joint angles in radians
-        Returns:
-            p_tcp: (..., 3) fingertip midpoint position in world frame (meters)
-            R_hand: (..., 3, 3) hand orientation matrix
-            sample_points: (..., N_pts, 3) discretized collision points along the moving arm links
-        """
-        batch_shape = q.shape[:-1]
-        device, dtype = q.device, q.dtype
+        self.nbody, self.ngeom = int(self.mjm.nbody), int(self.mjm.ngeom)
+        self.hand_id = int(self.mjm.body('hand').id)
+        self.hand_root, self.hand_anc = int(self.mjm.body_rootid[self.hand_id]), anc[self.hand_id][None, :].copy()
 
-        R = torch.eye(3, device = device, dtype = dtype).expand(*batch_shape, 3, 3)
-        p = torch.zeros(*batch_shape, 3, device = device, dtype = dtype)
+        self.cap_gids = [int(self.mjm.geom(g).id) for _, g, _, _, _ in PANDA_CAPSULES]
+        self.num_caps = len(self.cap_gids)
+        cap_bids = np.array([int(self.mjm.geom_bodyid[g]) for g in self.cap_gids], dtype = np.int32)
+        self.cap_roots, self.cap_anc = self.mjm.body_rootid[cap_bids].astype(np.int32), anc[cap_bids].copy()
+        self.cap_hl = np.array([float(self.mjm.geom_size[g, 1]) for g in self.cap_gids], dtype = np.float32)[None, :, None]
 
-        joint_positions = []
-        cos_q = torch.cos(q)
-        sin_q = torch.sin(q)
-        zeros = torch.zeros_like(cos_q[..., 0])
-        ones = torch.ones_like(cos_q[..., 0])
+        self._q = np.zeros((engine_worlds, int(self.mjm.nq)), dtype = np.float32)
+        self._q[:, 7:9] = 0.036
+        self._v0 = np.zeros((engine_worlds, int(self.mjm.nv)), dtype = np.float32)
+        self._c0 = np.zeros((engine_worlds, int(self.mjm.nu)), dtype = np.float32)
 
-        for i in range(7):
-            p = p + torch.einsum('...ij,j->...i', R, self.body_pos[i])
-            R = torch.einsum('...ij,jk->...ik', R, self.body_rot[i])
+        self.register_buffer('q_low', torch.from_numpy(self.mjm.jnt_range[:7, 0].astype(np.float32)))
+        self.register_buffer('q_high', torch.from_numpy(self.mjm.jnt_range[:7, 1].astype(np.float32)))
+        self.register_buffer('q_home', torch.from_numpy(PANDA_HOME_Q.copy()))
+        self.register_buffer('cap_radii', torch.tensor([float(self.mjm.geom_size[g, 0]) for g in self.cap_gids], dtype = torch.float32))
 
-            c = cos_q[..., i]
-            s = sin_q[..., i]
-            Rz = torch.stack([
-                torch.stack([c, -s, zeros], dim = -1),
-                torch.stack([s,  c, zeros], dim = -1),
-                torch.stack([zeros, zeros, ones], dim = -1),
-            ], dim = -2)
-            R = torch.einsum('...ij,...jk->...ik', R, Rz)
-            joint_positions.append(p)
+    def _chunk(self, q: np.ndarray):
+        M = q.shape[0]
+        self._q[:M, :7] = q
+        if M < self.engine_worlds:
+            self._q[M:, :7] = PANDA_HOME_Q
 
-        # hand frame
-        p_hand = p + torch.einsum('...ij,j->...i', R, self.body_pos[7])
-        R_hand = torch.einsum('...ij,jk->...ik', R, self.body_rot[7])
-        joint_positions.append(p_hand)
+        if self.backend == 'mps':
+            self.eng.set_state(self._q, self._v0, self._c0)
+            self.eng.forward()
+            self._mx.eval(self.eng.xpos, self.eng.xmat, self.eng.geom_xpos, self.eng.geom_xmat, self.eng.cdof, self.eng.subtree_com)
+            xpos, xmat = np.array(self.eng.xpos[:M]), np.array(self.eng.xmat[:M]).reshape(M, self.nbody, 3, 3)
+            gx, gm = np.array(self.eng.geom_xpos[:M])[:, self.cap_gids], np.array(self.eng.geom_xmat[:M]).reshape(M, self.ngeom, 3, 3)[:, self.cap_gids]
+            cdof, scom = np.array(self.eng.cdof[:M])[:, :7], np.array(self.eng.subtree_com[:M])
+        else:
+            wp, mjw = self._wp, self._mjw
+            wp.copy(self.d_warp.qpos, wp.array(self._q, dtype = wp.float32, device = self.d_warp.qpos.device))
+            mjw.kinematics(self.m_warp, self.d_warp)
+            mjw.com_pos(self.m_warp, self.d_warp)
+            xpos, xmat = self.d_warp.xpos.numpy()[:M], self.d_warp.xmat.numpy()[:M]
+            gx, gm = self.d_warp.geom_xpos.numpy()[:M, self.cap_gids], self.d_warp.geom_xmat.numpy()[:M, self.cap_gids]
+            cdof, scom = self.d_warp.cdof.numpy()[:M, :7], self.d_warp.subtree_com.numpy()[:M]
 
-        # TCP (pinch midpoint between fingers)
-        p_tcp = p_hand + torch.einsum('...ij,j->...i', R_hand, self.tcp_local)
-        joint_positions.append(p_tcp)
+        R_h = xmat[:, self.hand_id].copy()
+        p_tcp = xpos[:, self.hand_id] + np.einsum('mij,j->mi', R_h, PANDA_TCP_LOCAL)
+        z = gm[:, :, :, 2]
+        return tuple(x.astype(np.float32) for x in (p_tcp, R_h, gx - self.cap_hl * z, gx + self.cap_hl * z, cdof, scom))
 
-        nodes = torch.stack(joint_positions, dim = -2)  # (..., 9, 3)
+    def eval_fk_np(self, q: np.ndarray):
+        if q.shape[0] <= self.engine_worlds:
+            return self._chunk(q)
+        chunks = [self._chunk(q[i:i + self.engine_worlds]) for i in range(0, q.shape[0], self.engine_worlds)]
+        return tuple(np.concatenate([c[k] for c in chunks], axis = 0) for k in range(6))
 
-        # Discretize moving links into sample points s_i(q) (Eq. 36)
-        samples = []
-        for idx_a, idx_b, n_sub in self.link_segments:
-            pa = nodes[..., idx_a, :]
-            pb = nodes[..., idx_b, :]
-            for k in range(1, n_sub + 1):
-                alpha = k / n_sub
-                samples.append((1.0 - alpha) * pa + alpha * pb)
+    def forward(self, q: Tensor):
+        return _MuJoCoWarpFK.apply(q, self)
 
-        sample_points = torch.stack(samples, dim = -2)  # (..., 15, 3)
-        return p_tcp, R_hand, sample_points
-
-
-# -----------------------------------------------------------------------------
-# Problem Generator & Differentiable IK + Obstacle Objective (3D Eq. 36)
-# -----------------------------------------------------------------------------
-
-LINK_RADIUS = 0.055  # approximate Panda link collision radius (m)
+# random targets & obstacles + 6-DoF IK objective
 
 @torch.no_grad()
-def sample_ik_problems(
-    fk: FrankaPandaKinematics,
-    batch_size: int,
-    num_obstacles: int = 2,
-    device: torch.device = torch.device('cpu'),
-    seed: int | None = None
-):
-    """
-    Samples a batch of guaranteed-feasible 3D Franka Panda IK + obstacle avoidance problems.
-    Note: ground-truth q_star is used ONLY to guarantee target reachability and obstacle
-    feasibility; it is NEVER revealed to FlowOptimizer (100% self-supervised training).
-    """
-    gen = None
-    if seed is not None:
-        gen = torch.Generator(device = 'cpu').manual_seed(seed)
-
-    def rand_u(shape):
-        if gen is not None:
-            return torch.rand(shape, generator = gen).to(device)
-        return torch.rand(shape, device = device)
-
-    q_low = fk.q_low.to(device)
-    q_high = fk.q_high.to(device)
-    # Keep a small margin inside joint limits so targets are comfortably reachable
+def sample_ik_problems(fk: MuJoCoWarpPanda, batch_size: int, num_obstacles: int = 2, min_obstacles: int | None = None, device: torch.device = torch.device('cpu'), seed: int | None = None):
+    gen = torch.Generator(device = 'cpu').manual_seed(seed) if exists(seed) else None
+    rand_u = lambda s: (torch.rand(s, generator = gen) if exists(gen) else torch.rand(s)).to(device)
+    q_low, q_high, cap_r = fk.q_low.to(device), fk.q_high.to(device), fk.cap_radii.to(device)
     margin = 0.12 * (q_high - q_low)
-    q_lo_s = q_low + margin
-    q_hi_s = q_high - margin
 
-    # Rejection sample reachable front/side workspace targets above the table
-    valid_q = []
-    valid_target = []
-    valid_pts = []
-
-    while sum(t.shape[0] for t in valid_q) < batch_size:
-        cand_n = batch_size * 4
-        q_cand = q_lo_s + rand_u((cand_n, 7)) * (q_hi_s - q_lo_s)
-        p_tcp, _, pts = fk(q_cand)
-
-        r_xy = torch.linalg.norm(p_tcp[:, :2], dim = -1)
-        ok = (
-            (p_tcp[:, 2] >= 0.18) & (p_tcp[:, 2] <= 0.85) &
-            (p_tcp[:, 0] >= -0.25) & (p_tcp[:, 0] <= 0.72) &
-            (r_xy >= 0.28) & (r_xy <= 0.72) &
-            (pts[..., 2].min(dim = -1).values >= 0.08)
-        )
+    valid = []
+    while sum(v[0].shape[0] for v in valid) < batch_size:
+        p, R, ca, cb = fk((q_low + margin) + rand_u((max(batch_size * 4, 256), 7)) * ((q_high - margin) - (q_low + margin)))
+        r_xy, flr = torch.linalg.norm(p[:, :2], dim = -1), floor_clr(ca, cb, cap_r).amin(dim = -1)
+        ok = (p[:, 2] >= 0.20) & (p[:, 2] <= 0.85) & (p[:, 0] >= -0.22) & (p[:, 0] <= 0.72) & (r_xy >= 0.28) & (r_xy <= 0.72) & (flr >= 0.06)
         if ok.any():
-            valid_q.append(q_cand[ok])
-            valid_target.append(p_tcp[ok])
-            valid_pts.append(pts[ok])
+            valid.append((p[ok], R[ok], ca[ok], cb[ok]))
 
-    q_star = torch.cat(valid_q, dim = 0)[:batch_size]
-    targets = torch.cat(valid_target, dim = 0)[:batch_size]
-    star_pts = torch.cat(valid_pts, dim = 0)[:batch_size]  # (B, N_pts, 3)
+    t_pos, t_rot, s_a, s_b = (torch.cat(xs)[:batch_size] for xs in zip(*valid))
+    home_tcp, _, home_a, home_b = fk(fk.q_home.to(device).unsqueeze(0))
+    obs_c = torch.zeros((batch_size, num_obstacles, 3), device = device)
+    obs_r = torch.zeros((batch_size, num_obstacles), device = device)
 
-    # Home TCP position for placing challenging obstacles along the corridor
-    home_tcp, _, _ = fk(fk.q_home.to(device).unsqueeze(0))  # (1, 3)
-
-    obs_centers = torch.zeros((batch_size, num_obstacles, 3), device = device)
-    obs_radii = torch.zeros((batch_size, num_obstacles), device = device)
-
-    for m_idx in range(num_obstacles):
+    for j in range(num_obstacles):
         found = torch.zeros(batch_size, dtype = torch.bool, device = device)
-        # Fallback far-away safe obstacle if rare rejection fails
-        centers = torch.tensor([[0.0, 0.0, 3.0]], device = device).expand(batch_size, 3).clone()
-        radii = torch.full((batch_size,), 0.07, device = device)
+        cs = torch.tensor([[0.0, 0.0, 5.0]], device = device).expand(batch_size, 3).clone()
+        rs = torch.full((batch_size,), 0.075, device = device)
 
-        for _ in range(40):
+        for _ in range(45):
             if found.all():
                 break
             need = ~found
-            n_need = int(need.sum().item())
-
-            if m_idx == 0:
-                # Place first obstacle near the corridor between home pose and target!
-                frac = 0.35 + 0.35 * rand_u((n_need, 1))
-                base_c = (1.0 - frac) * home_tcp + frac * targets[need]
-                jitter = (rand_u((n_need, 3)) * 2.0 - 1.0) * torch.tensor([0.16, 0.22, 0.16], device = device)
-                c_cand = base_c + jitter
-                c_cand[:, 2] = c_cand[:, 2].clamp(0.18, 0.75)
+            n = int(need.sum().item())
+            if j == 0:
+                frac = 0.32 + 0.38 * rand_u((n, 1))
+                c = (1.0 - frac) * home_tcp + frac * t_pos[need] + (rand_u((n, 3)) * 2.0 - 1.0) * torch.tensor([0.16, 0.24, 0.16], device = device)
+                c[:, 2] = c[:, 2].clamp(0.20, 0.76)
             else:
-                # Second obstacle in the front/side workspace
-                c_cand = torch.stack([
-                    0.10 + 0.45 * rand_u((n_need,)),
-                    -0.42 + 0.84 * rand_u((n_need,)),
-                    0.18 + 0.55 * rand_u((n_need,)),
-                ], dim = -1)
-
-            r_cand = 0.065 + 0.035 * rand_u((n_need,))
-
-            # Must not collide with ground-truth arm q_star, target, or robot base column
-            d_arm = torch.linalg.norm(star_pts[need] - c_cand.unsqueeze(1), dim = -1).min(dim = -1).values
-            d_target = torch.linalg.norm(targets[need] - c_cand, dim = -1)
-            d_base_xy = torch.linalg.norm(c_cand[:, :2], dim = -1)
+                c = torch.stack([0.08 + 0.48 * rand_u((n,)), -0.44 + 0.88 * rand_u((n,)), 0.20 + 0.54 * rand_u((n,))], dim = -1)
+            r = 0.065 + 0.035 * rand_u((n,))
 
             safe = (
-                (d_arm >= r_cand + LINK_RADIUS + 0.035) &
-                (d_target >= r_cand + 0.08) &
-                (d_base_xy >= r_cand + 0.17)
+                (capsule_sphere_clr(s_a[need], s_b[need], cap_r, c.unsqueeze(1), r.unsqueeze(1)).amin(dim = (-1, -2)) >= 0.035) &
+                (capsule_sphere_clr(home_a.expand(n, -1, -1), home_b.expand(n, -1, -1), cap_r, c.unsqueeze(1), r.unsqueeze(1)).amin(dim = (-1, -2)) >= 0.025) &
+                (torch.linalg.norm(t_pos[need] - c, dim = -1) >= r + 0.08) &
+                (torch.linalg.norm(c[:, :2], dim = -1) >= r + 0.18)
             )
-
+            if j > 0:
+                safe = safe & ((torch.linalg.norm(obs_c[need, :j] - c.unsqueeze(1), dim = -1) - (obs_r[need, :j] + r.unsqueeze(1))).amin(dim = -1) >= 0.03)
             if safe.any():
-                need_idx = torch.where(need)[0]
-                ok_idx = need_idx[safe]
-                centers[ok_idx] = c_cand[safe]
-                radii[ok_idx] = r_cand[safe]
-                found[ok_idx] = True
+                idx = torch.where(need)[0][safe]
+                cs[idx], rs[idx], found[idx] = c[safe], r[safe], True
 
-        obs_centers[:, m_idx] = centers
-        obs_radii[:, m_idx] = radii
+        obs_c[:, j], obs_r[:, j] = cs, rs
 
-    return targets, obs_centers, obs_radii, q_star
+    if exists(min_obstacles) and num_obstacles > 0:
+        lo = max(0, min(int(min_obstacles), num_obstacles))
+        if lo < num_obstacles:
+            active = torch.floor(rand_u((batch_size,)) * (num_obstacles - lo + 1)).long() + lo
+            inactive = torch.arange(num_obstacles, device = device).unsqueeze(0) >= active.unsqueeze(1)
+            obs_c = torch.where(inactive.unsqueeze(-1), torch.tensor([0.0, 0.0, 5.0], device = device), obs_c)
+
+    return t_pos, t_rot, obs_c, obs_r
 
 
-def make_ik_objective(
-    fk: FrankaPandaKinematics,
-    targets: torch.Tensor,
-    obs_centers: torch.Tensor,
-    obs_radii: torch.Tensor,
-    obs_weight_quad: float = 40.0,
-    floor_weight: float = 10.0,
-    floor_z: float = 0.05
-):
-    """
-    Builds batched differentiable objective f(q) for real Franka Panda 7-DoF IK + obstacle avoidance
-    (3D real-robot generalization of FlowOptimizer Eq. 36).
-    Accepts q of shape (B, P, 7) and returns f(q) of shape (B, P).
-    """
-    tgt = targets.unsqueeze(1)
-    obs_c = obs_centers.unsqueeze(1).unsqueeze(2)
-    obs_r = (obs_radii + LINK_RADIUS).unsqueeze(1).unsqueeze(2)
+def make_ik_objective(fk: MuJoCoWarpPanda, target_pos: Tensor, target_rot: Tensor, obs_c: Tensor, obs_r: Tensor, rot_weight: float = 0.15):
+    tp, tR, oc, orad = target_pos.unsqueeze(1), target_rot.unsqueeze(1), obs_c.unsqueeze(1), obs_r.unsqueeze(1)
+    cap_r, has_obs = fk.cap_radii.to(target_pos.device), obs_c.shape[-2] > 0
 
-    def obj_fn(q: torch.Tensor) -> torch.Tensor:
-        p_tcp, _, pts = fk(q)
-
-        # Squared Euclidean distance (Eq. 36): smooth vanishing gradient at exact target
-        diff = p_tcp - tgt
-        reach_cost = (diff * diff).sum(dim = -1)
-
-        # Obstacle penetration penalty along all arm link sample points (Eq. 36)
-        d_obs = torch.sqrt(((pts.unsqueeze(-2) - obs_c) ** 2).sum(dim = -1) + 1e-8)
-        penetration = torch.relu(obs_r - d_obs)
-        obs_cost = obs_weight_quad * penetration.pow(2).sum(dim = (-1, -2))
-
-        # Floor / table clearance penalty
-        floor_pen = torch.relu(floor_z - pts[..., 2])
-        floor_cost = floor_weight * floor_pen.pow(2).sum(dim = -1)
-
-        return reach_cost + obs_cost + floor_cost
+    def obj_fn(q: Tensor) -> Tensor:
+        p_tcp, R_h, ca, cb = fk(q)
+        pos_cost = ((p_tcp - tp) ** 2).sum(dim = -1)
+        rot_cost = 0.25 * ((R_h - tR) ** 2).sum(dim = (-1, -2))
+        obs_cost = 50.0 * torch.relu(0.010 - capsule_sphere_clr(ca, cb, cap_r, oc, orad)).pow(2).sum(dim = (-1, -2)) if has_obs else 0.0
+        flr_cost = 15.0 * torch.relu(0.020 - floor_clr(ca, cb, cap_r)).pow(2).sum(dim = -1)
+        return pos_cost + rot_weight * rot_cost + obs_cost + flr_cost
 
     return obj_fn
 
 
-@torch.no_grad()
-def evaluate_ik_solutions(
-    fk: FrankaPandaKinematics,
-    q_pop: torch.Tensor,
-    targets: torch.Tensor,
-    obs_centers: torch.Tensor,
-    obs_radii: torch.Tensor,
-    obj_fn
-):
-    """Computes exact physical metrics (TCP error in mm, collision clearance, success rate)."""
-    f_vals = obj_fn(q_pop)  # (B, P)
-    best_idx = f_vals.argmin(dim = 1)
-    b_arange = torch.arange(q_pop.shape[0], device = q_pop.device)
-    best_q = q_pop[b_arange, best_idx]  # (B, 7)
-    best_f = f_vals[b_arange, best_idx]
-
-    p_tcp, _, pts = fk(best_q)
-    tcp_err_m = torch.linalg.norm(p_tcp - targets, dim = -1)
-    tcp_err_mm = tcp_err_m * 1000.0
-
-    # Minimum surface clearance to any obstacle (>0 means strictly collision-free)
-    d_obs = torch.linalg.norm(pts.unsqueeze(-2) - obs_centers.unsqueeze(1), dim = -1)
-    clearance_m = (d_obs - (obs_radii.unsqueeze(1) + LINK_RADIUS)).amin(dim = (-1, -2))
-    collision_free = clearance_m >= -0.005  # allow <=5mm numerical skin tolerance
-    success_15mm = (tcp_err_mm <= 15.0) & collision_free
-    success_10mm = (tcp_err_mm <= 10.0) & collision_free
-
-    return {
-        'best_q': best_q,
-        'best_f': best_f,
-        'mean_obj': best_f.mean().item(),
-        'mean_err_mm': tcp_err_mm.mean().item(),
-        'median_err_mm': tcp_err_mm.median().item(),
-        'p90_err_mm': torch.quantile(tcp_err_mm, 0.90).item(),
-        'collision_free_pct': collision_free.float().mean().item() * 100.0,
-        'success_15mm_pct': success_15mm.float().mean().item() * 100.0,
-        'success_10mm_pct': success_10mm.float().mean().item() * 100.0,
-        'tcp_err_mm_all': tcp_err_mm.cpu().numpy(),
-        'clearance_mm_all': (clearance_m * 1000.0).cpu().numpy(),
-    }
-
-
-def sample_initial_population(
-    fk: FrankaPandaKinematics,
-    batch_size: int,
-    pop_size: int,
-    device: torch.device,
-    spread: float = 0.55,
-    center_jitter: float = 0.45,
-    seed: int | None = None
-) -> torch.Tensor:
-    """Samples initial populations of 7-DoF Panda joint angles around perturbed home configurations."""
-    gen = None
-    if seed is not None:
-        gen = torch.Generator(device = 'cpu').manual_seed(seed)
-
-    def randn_g(shape):
-        if gen is not None:
-            return torch.randn(shape, generator = gen).to(device)
-        return torch.randn(shape, device = device)
-
-    q_home = fk.q_home.to(device).view(1, 1, 7)
-    q_low = fk.q_low.to(device).view(1, 1, 7)
-    q_high = fk.q_high.to(device).view(1, 1, 7)
-
-    mu_0 = q_home + center_jitter * randn_g((batch_size, 1, 7))
-    z0 = mu_0 + spread * randn_g((batch_size, pop_size, 7))
-    return z0.clamp(min = q_low, max = q_high)
-
-
-# -----------------------------------------------------------------------------
-# Optimization Baselines (Paper Section 5.1)
-# -----------------------------------------------------------------------------
-
-def run_ms_adam(z0, obj_fn, bounds, num_iters: int, lr: float = 0.15):
-    q = z0.clone().detach().requires_grad_(True)
-    opt = Adam([q], lr = lr)
-    low, high = bounds[0].to(z0), bounds[1].to(z0)
-    traj = [q.detach().clone()]
-    for _ in range(num_iters):
-        opt.zero_grad()
-        loss = obj_fn(q).sum()
-        loss.backward()
-        opt.step()
-        with torch.no_grad():
-            q.clamp_(min = low, max = high)
-        traj.append(q.detach().clone())
-    return q.detach(), traj
-
-
-def run_ms_gd(z0, obj_fn, bounds, num_iters: int, lr: float = 0.25):
-    q = z0.clone().detach().requires_grad_(True)
-    low, high = bounds[0].to(z0), bounds[1].to(z0)
-    traj = [q.detach().clone()]
-    for _ in range(num_iters):
-        if q.grad is not None:
-            q.grad.zero_()
-        loss = obj_fn(q).sum()
-        loss.backward()
-        with torch.no_grad():
-            q.sub_(lr * q.grad.clamp(-5.0, 5.0))
-            q.clamp_(min = low, max = high)
-        traj.append(q.detach().clone())
-    return q.detach(), traj
+def sample_pop(fk: MuJoCoWarpPanda, batch_size: int, pop_size: int, device: torch.device, spread: float = 0.60, jitter: float = 0.45, rand_frac: float = 0.0, seed: int | None = None) -> Tensor:
+    gen = torch.Generator(device = 'cpu').manual_seed(seed) if exists(seed) else None
+    randn = lambda s: (torch.randn(s, generator = gen) if exists(gen) else torch.randn(s)).to(device)
+    rand = lambda s: (torch.rand(s, generator = gen) if exists(gen) else torch.rand(s)).to(device)
+    q_low, q_high = fk.q_low.to(device).view(1, 1, 7), fk.q_high.to(device).view(1, 1, 7)
+    mu = fk.q_home.to(device).view(1, 1, 7) + jitter * randn((batch_size, 1, 7))
+    n_rand = int(batch_size * rand_frac)
+    if n_rand > 0:
+        margin = 0.10 * (q_high - q_low)
+        mu[:n_rand] = (q_low + margin) + rand((n_rand, 1, 7)) * ((q_high - margin) - (q_low + margin))
+    return (mu + spread * randn((batch_size, pop_size, 7))).clamp(q_low, q_high)
 
 
 @torch.no_grad()
-def run_cem(z0, obj_fn, bounds, num_iters: int, elite_frac: float = 0.2):
-    pop = z0.clone()
-    low, high = bounds[0].to(z0), bounds[1].to(z0)
-    batch, pop_size, dim = pop.shape
-    n_elites = max(2, int(pop_size * elite_frac))
-    traj = [pop.clone()]
-    for _ in range(num_iters):
-        f_vals = obj_fn(pop)
-        _, idx = torch.topk(f_vals, k = n_elites, dim = 1, largest = False)
-        elites = pop.gather(1, idx.unsqueeze(-1).expand(-1, -1, dim))
-        mu = elites.mean(dim = 1, keepdim = True)
-        std = elites.std(dim = 1, unbiased = False, keepdim = True).clamp(min = 0.015)
-        new_pop = (mu + std * torch.randn_like(pop)).clamp(min = low, max = high)
-        # Keep best elite to prevent regression
-        new_pop[:, 0] = elites[:, 0]
-        pop = new_pop
-        traj.append(pop.clone())
-    return pop, traj
-
-
-@torch.no_grad()
-def run_random_search(z0, obj_fn, bounds, num_iters: int):
-    pop = z0.clone()
-    low, high = bounds[0].to(z0), bounds[1].to(z0)
-    best_pop = pop.clone()
-    best_f = obj_fn(pop)
-    traj = [best_pop.clone()]
-    for _ in range(num_iters):
-        cand = low + torch.rand_like(pop) * (high - low)
-        f_cand = obj_fn(cand)
-        better = f_cand < best_f
-        best_pop = torch.where(better.unsqueeze(-1), cand, best_pop)
-        best_f = torch.where(better, f_cand, best_f)
-        traj.append(best_pop.clone())
-    return best_pop, traj
-
-
-# -----------------------------------------------------------------------------
-# Real-Robot MuJoCo 3D Visualization Suite
-# -----------------------------------------------------------------------------
-
-def build_panda_mujoco_renderer(num_obstacles: int = 2, max_trail: int = 24, width: int = 640, height: int = 480):
-    import mujoco
-    from robot_descriptions import panda_mj_description
-
-    scene_path = os.path.join(os.path.dirname(panda_mj_description.MJCF_PATH), 'scene.xml')
-    spec = mujoco.MjSpec.from_file(scene_path)
-
-    # Target sphere (bright emerald green)
-    b_tgt = spec.worldbody.add_body(name = 'target_marker', mocap = True, pos = [0, 0, -5])
-    b_tgt.add_geom(
-        name = 'target_marker_geom',
-        type = mujoco.mjtGeom.mjGEOM_SPHERE,
-        size = [0.032, 0, 0],
-        rgba = [0.12, 0.95, 0.38, 0.92],
-        contype = 0,
-        conaffinity = 0
+def eval_ik(fk: MuJoCoWarpPanda, q_pop: Tensor, t_pos: Tensor, t_rot: Tensor, obs_c: Tensor, obs_r: Tensor, obj_fn) -> dict:
+    f = obj_fn(q_pop)
+    idx = f.argmin(dim = 1)
+    ar = torch.arange(q_pop.shape[0], device = q_pop.device)
+    p, R, ca, cb = fk(q_pop[ar, idx])
+    pos_mm, rot_deg = torch.linalg.norm(p - t_pos, dim = -1) * 1000.0, rotation_deg(R, t_rot)
+    cap_r = fk.cap_radii.to(q_pop.device)
+    flr = floor_clr(ca, cb, cap_r).amin(dim = -1)
+    cf = (torch.minimum(capsule_sphere_clr(ca, cb, cap_r, obs_c, obs_r).amin(dim = (-1, -2)), flr) if obs_c.shape[-2] > 0 else flr) >= 0.0
+    return dict(
+        mean_obj = f[ar, idx].mean().item(), mean_mm = pos_mm.mean().item(), med_mm = pos_mm.median().item(),
+        med_deg = rot_deg.median().item(), coll_free = cf.float().mean().item() * 100.0,
+        ok_6dof = ((pos_mm <= 10.0) & (rot_deg <= 5.0) & cf).float().mean().item() * 100.0,
     )
 
-    # TCP fingertip highlight sphere (cyan)
-    b_tcp = spec.worldbody.add_body(name = 'tcp_marker', mocap = True, pos = [0, 0, -5])
-    b_tcp.add_geom(
-        name = 'tcp_marker_geom',
-        type = mujoco.mjtGeom.mjGEOM_SPHERE,
-        size = [0.016, 0, 0],
-        rgba = [0.10, 0.82, 1.0, 0.90],
-        contype = 0,
-        conaffinity = 0
-    )
+# continuous switching rollout & hand close-up mp4
 
-    # Obstacles (translucent crimson/coral spheres)
-    obs_colors = [
-        [0.92, 0.18, 0.22, 0.80],
-        [0.96, 0.38, 0.14, 0.80],
-        [0.85, 0.15, 0.45, 0.80],
-    ]
-    for j in range(num_obstacles):
-        b_obs = spec.worldbody.add_body(name = f'obstacle_{j}', mocap = True, pos = [0, 0, -5])
-        b_obs.add_geom(
-            name = f'obstacle_{j}_geom',
-            type = mujoco.mjtGeom.mjGEOM_SPHERE,
-            size = [0.08, 0, 0],
-            rgba = obs_colors[j % len(obs_colors)],
-            contype = 0,
-            conaffinity = 0
-        )
+@torch.no_grad()
+def plan_via(fk: MuJoCoWarpPanda, q0: np.ndarray, q1: np.ndarray, obs_c: np.ndarray, obs_r: np.ndarray, seed: int = 0) -> np.ndarray:
+    dev, cap_r, mid = fk.q_low.device, fk.cap_radii.to(fk.q_low.device), 0.5 * (q0 + q1)
+    rng = np.random.default_rng(seed)
+    off = rng.normal(0.0, 0.85, size = (128, 7)).astype(np.float32)
+    off[:32, 1] -= 0.55
+    off[:32, 3] -= 0.40
+    off[32:64, 1] += 0.45
+    off[64:96, 0] += rng.choice([-0.75, 0.75], size = 32).astype(np.float32)
+    off[0] = 0.0
+    cands = np.clip(mid[None, :] + off, fk.q_low.cpu().numpy(), fk.q_high.cpu().numpy())
+    s = np.linspace(0.125, 0.875, 7, dtype = np.float32)
+    bez = ((1.0 - s) ** 2)[None, :, None] * q0 + (2.0 * s * (1.0 - s))[None, :, None] * cands[:, None, :] + (s ** 2)[None, :, None] * q1
+    _, _, ca, cb = fk(torch.from_numpy(bez).to(dev))
+    flr = floor_clr(ca, cb, cap_r).amin(dim = (-1, -2))
+    if obs_c.shape[0] > 0:
+        clr = torch.minimum(capsule_sphere_clr(ca, cb, cap_r, torch.from_numpy(obs_c).to(dev)[None, None], torch.from_numpy(obs_r).to(dev)[None, None]).amin(dim = (-1, -2, -3)), flr).cpu().numpy()
+    else:
+        clr = flr.cpu().numpy()
+    return cands[int(np.argmax(np.minimum(clr, 0.035) - 0.005 * np.linalg.norm(cands - mid, axis = -1)))].astype(np.float32)
 
-    # End-effector flow trajectory trail dots (gold/amber)
-    for k in range(max_trail):
-        alpha = 0.25 + 0.65 * (k / max(max_trail - 1, 1))
-        b_tr = spec.worldbody.add_body(name = f'trail_{k}', mocap = True, pos = [0, 0, -5])
-        b_tr.add_geom(
-            name = f'trail_{k}_geom',
-            type = mujoco.mjtGeom.mjGEOM_SPHERE,
-            size = [0.009, 0, 0],
-            rgba = [1.0, 0.80, 0.15, alpha],
-            contype = 0,
-            conaffinity = 0
-        )
+
+@torch.no_grad()
+def sample_switching_scene(fk: MuJoCoWarpPanda, num_points: int = 6, num_obstacles: int = 6, seed: int = 2026) -> dict:
+    dev, cap_r, rng = fk.q_low.device, fk.cap_radii.to(fk.q_low.device), np.random.default_rng(seed)
+    _, _, home_a, home_b = fk(fk.q_home.to(dev).unsqueeze(0))
+    obs = []
+    for _ in range(num_obstacles * 200):
+        if len(obs) >= num_obstacles:
+            break
+        c = np.array([rng.uniform(0.22, 0.56), rng.uniform(-0.36, 0.36), rng.uniform(0.22, 0.68)], dtype = np.float32)
+        r = float(rng.uniform(0.056, 0.072))
+        if np.linalg.norm(c[:2]) < r + 0.19 or any(np.linalg.norm(c - oc) < r + orad + 0.045 for oc, orad in obs):
+            continue
+        hc = capsule_sphere_clr(home_a, home_b, cap_r, torch.from_numpy(c).to(dev).view(1, 1, 3), torch.tensor([[r]], device = dev)).amin().item()
+        if hc >= 0.035:
+            obs.append((c, r))
+
+    obs_c = np.stack([c for c, _ in obs]) if obs else np.zeros((0, 3), np.float32)
+    obs_r = np.array([r for _, r in obs], dtype = np.float32) if obs else np.zeros((0,), np.float32)
+    oc_t, or_t = torch.from_numpy(obs_c).to(dev), torch.from_numpy(obs_r).to(dev)
+
+    gen, m = torch.Generator(device = 'cpu').manual_seed(seed), 0.14 * (fk.q_high - fk.q_low)
+    p, R, ca, cb = fk((fk.q_low + m).to(dev) + torch.rand((4096, 7), generator = gen).to(dev) * ((fk.q_high - m) - (fk.q_low + m)).to(dev))
+    flr = floor_clr(ca, cb, cap_r).amin(dim = -1)
+    oclr = capsule_sphere_clr(ca, cb, cap_r, oc_t.unsqueeze(0), or_t.unsqueeze(0)).amin(dim = (-1, -2)) if len(obs) > 0 else torch.ones_like(flr)
+    dtgt = (torch.linalg.norm(p.unsqueeze(1) - oc_t.unsqueeze(0), dim = -1) - or_t.unsqueeze(0)).amin(dim = -1) if len(obs) > 0 else torch.ones_like(flr)
+
+    base = (p[:, 0] >= 0.24) & (p[:, 0] <= 0.62) & (p[:, 1].abs() <= 0.42) & (p[:, 2] >= 0.22) & (p[:, 2] <= 0.74) & (flr >= 0.07) & (oclr >= 0.035) & (dtgt >= 0.075)
+    ok = torch.where(base & (R[:, 0, 2] >= -0.25) & (R[:, 2, 2] <= 0.35))[0].cpu().numpy()
+    if len(ok) < num_points:
+        ok = torch.where(base)[0].cpu().numpy()
+
+    p_ok = p[ok].cpu().numpy()
+    chosen = [int(ok[rng.integers(len(ok))])]
+    while len(chosen) < min(num_points, len(ok)):
+        p_prev = p[chosen[-1]].cpu().numpy()
+        d_min = np.linalg.norm(p_ok[:, None] - p[chosen].cpu().numpy()[None, :], axis = -1).min(axis = 1)
+        bonus = np.zeros(len(ok), dtype = np.float32)
+        if len(obs) > 0:
+            ab = p_ok - p_prev[None, :]
+            t = np.clip(((obs_c[None] - p_prev[None, None]) * ab[:, None]).sum(-1) / np.maximum((ab * ab).sum(-1, keepdims = True), 1e-8), 0.1, 0.9)
+            seg_d = np.linalg.norm(p_prev[None, None] + t[..., None] * ab[:, None] - obs_c[None], axis = -1) - obs_r[None]
+            bonus = (seg_d.min(axis = 1) < 0.11).astype(np.float32) * 0.35
+        chosen.append(int(ok[int(np.argmax(d_min + bonus))]))
+    return dict(obs_c = obs_c, obs_r = obs_r, wp_pos = p[chosen].cpu().numpy(), wp_rot = R[chosen].cpu().numpy())
+
+
+def rollout_switching(fk: MuJoCoWarpPanda, opt: FlowOptimizer, scene: dict, pop_size: int = 20, ik_iters: int = 15, seed: int = 2026) -> list[dict]:
+    dev = next(opt.parameters()).device
+    obs_c, obs_r, wp_pos_np, wp_rot_np = scene['obs_c'], scene['obs_r'], scene['wp_pos'], scene['wp_rot']
+    oc_t, or_t = torch.from_numpy(obs_c).to(dev), torch.from_numpy(obs_r).to(dev)
+    wp_pos, wp_rot = torch.from_numpy(wp_pos_np).to(dev), torch.from_numpy(wp_rot_np).to(dev)
+    q_low, q_high, mjm = fk.q_low.to(dev), fk.q_high.to(dev), fk.mjm
+    c_lo, c_hi = mjm.actuator_ctrlrange[:7, 0].astype(np.float32), mjm.actuator_ctrlrange[:7, 1].astype(np.float32)
+
+    if fk.backend == 'mps':
+        import mlx.core as mx
+        from mujoco_warp.mps import BatchedEngine
+        eng = BatchedEngine(mjm, nworld = 1)
+        gpos, gsize = mjm.geom_pos[None].astype(np.float32).copy(), mjm.geom_size[None].astype(np.float32).copy()
+        for j in range(obs_c.shape[0]):
+            gid = int(mjm.geom(f'obstacle_{j}').id)
+            gpos[0, gid], gsize[0, gid, 0] = obs_c[j], obs_r[j]
+        eng.set_world_tables(np.array([0]), geom_pos = gpos, geom_size = gsize)
+        q0_9 = np.concatenate([PANDA_HOME_Q, [0.038, 0.038]]).astype(np.float32)[None]
+        eng.set_state(q0_9, np.zeros((1, mjm.nv), np.float32), q0_9)
+
+        def sim_step(q_des):
+            eng.forward(); mx.eval(eng.qfrc_bias, eng.ncon, eng.qpos)
+            q_now, ncon = np.array(eng.qpos)[0].copy(), int(np.array(eng.ncon)[0])
+            ctrl = q_des[None].copy()
+            ctrl[0, :7] = np.clip(q_des[:7] + np.array(eng.qfrc_bias)[0, :7] / PANDA_KP, c_lo, c_hi)
+            eng.step(ctrl = ctrl, substeps = 5)
+            return q_now, ncon
+        get_q7 = lambda: np.array(eng.qpos)[0, :7].copy()
+    else:
+        mjd = mujoco.MjData(mjm)
+        for j in range(obs_c.shape[0]):
+            gid = int(mjm.geom(f'obstacle_{j}').id)
+            mjm.geom_pos[gid], mjm.geom_size[gid, 0] = obs_c[j], obs_r[j]
+        mjd.qpos[:7], mjd.qpos[7:9] = PANDA_HOME_Q, 0.038
+
+        def sim_step(q_des):
+            mujoco.mj_forward(mjm, mjd)
+            q_now, ncon = mjd.qpos.copy(), int(mjd.ncon)
+            mjd.ctrl[:], mjd.ctrl[:7] = q_des, np.clip(q_des[:7] + mjd.qfrc_bias[:7] / PANDA_KP, c_lo, c_hi)
+            for _ in range(5):
+                mujoco.mj_step(mjm, mjd)
+            return q_now, ncon
+        get_q7 = lambda: mjd.qpos[:7].copy()
+
+    q_cur, frames, num_wps, n_trans, n_hold = PANDA_HOME_Q.copy(), [], wp_pos_np.shape[0], 100, 45
+    for seg, wi in enumerate(list(range(num_wps)) + [0]):
+        obj = make_ik_objective(fk, wp_pos[wi:wi + 1], wp_rot[wi:wi + 1], oc_t.unsqueeze(0), or_t.unsqueeze(0))
+        gen, half, qc_t = torch.Generator(device = 'cpu').manual_seed(seed + 500 + seg), pop_size // 2, torch.from_numpy(q_cur).to(dev).view(1, 1, 7)
+        z_loc = (qc_t + 0.35 * torch.randn((1, half, 7), generator = gen).to(dev)).clamp(q_low, q_high)
+        z_loc[0, 0] = qc_t[0, 0]
+        z0 = torch.cat([z_loc, sample_pop(fk, 1, pop_size - half, dev, spread = 0.65, jitter = 0.45, seed = seed + 900 + seg)], dim = 1)
+
+        with torch.no_grad():
+            sol = opt.optimize(z0, obj, num_iters = ik_iters)
+            q_goal = sol[0, obj(sol)[0].argmin().item()].cpu().numpy().astype(np.float32)
+            pg, Rg, _, _ = fk(torch.from_numpy(q_goal).to(dev).unsqueeze(0))
+            goal_ok = (torch.linalg.norm(pg[0] - wp_pos[wi]).item() * 1000.0 <= 12.0) and (rotation_deg(Rg[0], wp_rot[wi]).item() <= 6.0)
+
+        qs, qm, qg = (np.concatenate([x, [0.038, 0.038]]).astype(np.float32) for x in (q_cur, plan_via(fk, q_cur, q_goal, obs_c, obs_r, seed + seg), q_goal))
+        for blk in range(n_trans + n_hold):
+            hold = blk >= n_trans
+            if not hold:
+                s = blk / n_trans
+                a = 10.0 * s**3 - 15.0 * s**4 + 6.0 * s**5
+                q_des = ((1.0 - a) ** 2) * qs + (2.0 * a * (1.0 - a)) * qm + (a ** 2) * qg
+            else:
+                q_des = qg.copy()
+                q_des[7:9] = (0.038 - 0.026 * math.sin(math.pi * (blk - n_trans) / max(n_hold - 1, 1))) if goal_ok else 0.038
+
+            q_now, ncon = sim_step(q_des)
+            if blk % 5 == 0 or blk == n_trans + n_hold - 1:
+                with torch.no_grad():
+                    pt, Rt, _, _ = fk(torch.from_numpy(q_now[:7]).to(dev).unsqueeze(0))
+                frames.append(dict(
+                    wi = wi, num_wps = num_wps, q7 = q_now[:7].copy(), qf = q_now[7:9].copy(),
+                    tcp = pt[0].cpu().numpy(), rot = Rt[0].cpu().numpy(),
+                    mm = torch.linalg.norm(pt[0] - wp_pos[wi]).item() * 1000.0,
+                    deg = rotation_deg(Rt[0], wp_rot[wi]).item(), ncon = ncon, hold = hold,
+                ))
+        q_cur = get_q7()
+
+    return frames
+
+
+def render_closeup_mp4(scene: dict, unt_frames: list[dict], trn_frames: list[dict], out_path: Path):
+    obs_c, obs_r, wp_pos, wp_rot = scene['obs_c'], scene['obs_r'], scene['wp_pos'], scene['wp_rot']
+    spec = mujoco.MjSpec.from_file(panda_scene_path())
+
+    def triad(name: str, L: float, r: float):
+        b = spec.worldbody.add_body(name = f'{name}_f', mocap = True, pos = [0, 0, -5])
+        for ax, end, col in (('x', [L, 0, 0], [0.96, 0.22, 0.24, 0.95]), ('y', [0, L, 0], [0.16, 0.92, 0.36, 0.95]), ('z', [0, 0, L], [0.18, 0.62, 0.98, 0.95])):
+            b.add_geom(name = f'{name}_{ax}', type = mujoco.mjtGeom.mjGEOM_CAPSULE, size = [r, 0, 0], fromto = [0, 0, 0] + end, rgba = col, contype = 0, conaffinity = 0)
+        return b
+
+    triad('tgt', 0.10, 0.005).add_geom(name = 'tgt_s', type = mujoco.mjtGeom.mjGEOM_SPHERE, size = [0.024, 0, 0], rgba = [0.12, 0.95, 0.42, 0.72], contype = 0, conaffinity = 0)
+    triad('tcp', 0.07, 0.0035).add_geom(name = 'tcp_s', type = mujoco.mjtGeom.mjGEOM_SPHERE, size = [0.013, 0, 0], rgba = [0.10, 0.85, 1.0, 0.95], contype = 0, conaffinity = 0)
+
+    cols = ([0.92, 0.18, 0.22, 0.85], [0.96, 0.42, 0.12, 0.85], [0.88, 0.16, 0.48, 0.85], [0.95, 0.28, 0.28, 0.85], [0.98, 0.56, 0.14, 0.85], [0.78, 0.18, 0.38, 0.85])
+    for j in range(obs_c.shape[0]):
+        spec.worldbody.add_body(name = f'obs_{j}', mocap = True, pos = [0, 0, -5]).add_geom(name = f'obs_{j}_g', type = mujoco.mjtGeom.mjGEOM_SPHERE, size = [0.08, 0, 0], rgba = cols[j % len(cols)], contype = 0, conaffinity = 0)
 
     model = spec.compile()
-    data = mujoco.MjData(model)
-    renderer = mujoco.Renderer(model, height = height, width = width)
-
-    mocap_ids = {
-        'target': model.body('target_marker').mocapid[0],
-        'tcp': model.body('tcp_marker').mocapid[0],
-        'obstacles': [model.body(f'obstacle_{j}').mocapid[0] for j in range(num_obstacles)],
-        'obs_geoms': [model.geom(f'obstacle_{j}_geom').id for j in range(num_obstacles)],
-        'trail': [model.body(f'trail_{k}').mocapid[0] for k in range(max_trail)],
-    }
-
-    return mujoco, model, data, renderer, mocap_ids
-
-
-def render_panda_frame(
-    mujoco,
-    model,
-    data,
-    renderer,
-    mocap_ids,
-    q7: np.ndarray,
-    target: np.ndarray,
-    obs_centers: np.ndarray,
-    obs_radii: np.ndarray,
-    tcp_pos: np.ndarray | None = None,
-    trail_pts: list[np.ndarray] | None = None,
-    azimuth: float = 135.0,
-    elevation: float = -22.0,
-    distance: float = 1.62
-) -> np.ndarray:
-    data.qpos[:7] = q7
-    data.qpos[7:9] = 0.035  # fingers slightly open around pinch point
-
-    data.mocap_pos[mocap_ids['target']] = target
-    if tcp_pos is not None:
-        data.mocap_pos[mocap_ids['tcp']] = tcp_pos
-    else:
-        data.mocap_pos[mocap_ids['tcp']] = [0, 0, -5]
-
-    for j, (mid, gid) in enumerate(zip(mocap_ids['obstacles'], mocap_ids['obs_geoms'])):
-        if j < len(obs_centers):
-            data.mocap_pos[mid] = obs_centers[j]
-            model.geom_size[gid, 0] = float(obs_radii[j])
-        else:
-            data.mocap_pos[mid] = [0, 0, -5]
-
-    trail_pts = trail_pts or []
-    for k, mid in enumerate(mocap_ids['trail']):
-        if k < len(trail_pts):
-            data.mocap_pos[mid] = trail_pts[k]
-        else:
-            data.mocap_pos[mid] = [0, 0, -5]
-
-    mujoco.mj_forward(model, data)
-
-    cam = mujoco.MjvCamera()
-    cam.lookat[:] = [0.16, 0.0, 0.44]
-    cam.distance = distance
-    cam.azimuth = azimuth
-    cam.elevation = elevation
-
-    renderer.update_scene(data, camera = cam)
-    return renderer.render().copy()
-
-
-def annotate_frame_pil(frame: np.ndarray, title: str, subtitle: str = '', badge_color = (22, 163, 74)) -> np.ndarray:
-    from PIL import Image, ImageDraw, ImageFont
-
-    img = Image.fromarray(frame).convert('RGBA')
-    overlay = Image.new('RGBA', img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    bar_h = 56 if subtitle else 34
-    draw.rectangle([0, 0, img.width, bar_h], fill = (12, 16, 24, 200))
-    draw.rectangle([0, 0, 6, bar_h], fill = (*badge_color, 255))
+    data, renderer = mujoco.MjData(model), mujoco.Renderer(model, height = 480, width = 640)
+    tgt_id, tcp_id = model.body('tgt_f').mocapid[0], model.body('tcp_f').mocapid[0]
+    obs_ids = [(model.body(f'obs_{j}').mocapid[0], model.geom(f'obs_{j}_g').id) for j in range(obs_c.shape[0])]
 
     try:
-        font_lg = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 18)
-        font_sm = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 14)
+        f_lg, f_sm = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 17), ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 13)
     except Exception:
-        font_lg = ImageFont.load_default()
-        font_sm = font_lg
+        f_lg = f_sm = ImageFont.load_default()
 
-    draw.text((16, 7), title, fill = (245, 248, 255, 255), font = font_lg)
-    if subtitle:
-        draw.text((16, 31), subtitle, fill = (195, 210, 230, 255), font = font_sm)
+    def front_az(tp: np.ndarray) -> float:
+        el = math.radians(-14.0)
+        def score(az):
+            r = math.radians(az)
+            ray = np.array([-math.cos(el) * math.cos(r), -math.cos(el) * math.sin(r), -math.sin(el)])
+            clr = min([1.0] + [float(np.linalg.norm((oc - tp) - float(np.dot(oc - tp, ray)) * ray)) for oc in obs_c if np.dot(oc - tp, ray) > 0])
+            return clr + (0.06 if (tp[1] >= 0.0) == (az >= 180.0) else 0.0)
+        return max((152.0, 168.0, 192.0, 208.0), key = score)
 
-    out = Image.alpha_composite(img, overlay).convert('RGB')
-    return np.asarray(out)
+    def draw_one(fr: dict, tp: np.ndarray, tr: np.ndarray, look: np.ndarray, az: float, dist: float, title: str, badge: tuple[int, int, int]):
+        data.qpos[:7], data.qpos[7:9] = fr['q7'], fr['qf']
+        data.mocap_pos[tgt_id], data.mocap_quat[tgt_id] = tp, rotmat_to_quat(tr)
+        data.mocap_pos[tcp_id], data.mocap_quat[tcp_id] = fr['tcp'], rotmat_to_quat(fr['rot'])
+        for j, (mid, gid) in enumerate(obs_ids):
+            data.mocap_pos[mid], model.geom_size[gid, 0] = obs_c[j], float(obs_r[j])
+        mujoco.mj_forward(model, data)
 
+        cam = mujoco.MjvCamera()
+        cam.lookat[:], cam.distance, cam.azimuth, cam.elevation = look, dist, az, -14.0
+        renderer.update_scene(data, camera = cam)
+        img = Image.fromarray(renderer.render().copy())
+        d = ImageDraw.Draw(img, 'RGBA')
+        d.rectangle([0, 0, img.width, 54], fill = (12, 16, 24, 205))
+        d.rectangle([0, 0, 6, 54], fill = (*badge, 255))
+        d.text((14, 7), title, fill = (245, 248, 255, 255), font = f_lg)
+        d.text((14, 30), f"Pos: {fr['mm']:.1f} mm | Rot: {fr['deg']:.1f} deg | Contacts: {fr['ncon']}", fill = (195, 210, 230, 255), font = f_sm)
+        return np.asarray(img)
 
-def generate_visualizations(
-    results_dir: Path,
-    fk: FrankaPandaKinematics,
-    untrained_opt: FlowOptimizer,
-    trained_opt: FlowOptimizer,
-    test_data: dict,
-    history_logs: dict,
-    bench_results: dict,
-    num_obstacles: int = 2
-):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
+    look_u = 0.5 * unt_frames[0]['tcp'] + 0.5 * wp_pos[unt_frames[0]['wi']]
+    look_t = 0.65 * trn_frames[0]['tcp'] + 0.35 * wp_pos[trn_frames[0]['wi']]
+    dist_u, az, video = 0.72, 172.0, []
 
-    results_dir.mkdir(parents = True, exist_ok = True)
-    device = next(trained_opt.parameters()).device
+    for fu, ft in zip(unt_frames, trn_frames):
+        wi = ft['wi']
+        tp, tr = wp_pos[wi], wp_rot[wi]
+        az = 0.85 * az + 0.15 * front_az(tp)
+        look_u = 0.78 * look_u + 0.22 * (0.5 * fu['tcp'] + 0.5 * tp)
+        dist_u = 0.82 * dist_u + 0.18 * float(np.clip(0.56 + 1.05 * np.linalg.norm(fu['tcp'] - tp), 0.58, 1.02))
+        look_t = 0.78 * look_t + 0.22 * (0.65 * ft['tcp'] + 0.35 * tp)
+        locked = ft['hold'] and ft['mm'] <= 10.0 and ft['deg'] <= 5.0 and ft['ncon'] == 0
 
-    targets = test_data['targets']
-    obs_c = test_data['obs_centers']
-    obs_r = test_data['obs_radii']
-    z0_test = test_data['z0']
-    obj_fn = make_ik_objective(fk, targets, obs_c, obs_r)
-
-    # Pick 5 diverse held-out showcase problems where trained FlowOptimizer shines and obstacles are prominent
-    with torch.no_grad():
-        untrained_final, untrained_traj = untrained_opt.optimize(z0_test, obj_fn, return_trajectory = True)
-        trained_final, trained_traj = trained_opt.optimize(z0_test, obj_fn, return_trajectory = True)
-
-    untrained_eval = evaluate_ik_solutions(fk, untrained_final, targets, obs_c, obs_r, obj_fn)
-    trained_eval = evaluate_ik_solutions(fk, trained_final, targets, obs_c, obs_r, obj_fn)
-
-    # Rank showcase indices: large initial error, low trained error, strictly collision-free
-    init_eval = evaluate_ik_solutions(fk, z0_test, targets, obs_c, obs_r, obj_fn)
-    scores = []
-    for i in range(targets.shape[0]):
-        if trained_eval['clearance_mm_all'][i] >= 0.0 and trained_eval['tcp_err_mm_all'][i] < 15.0:
-            # Prefer big visual improvement and well-placed front targets
-            tgt_i = targets[i].cpu().numpy()
-            if tgt_i[0] > 0.15:
-                scores.append((init_eval['tcp_err_mm_all'][i] - trained_eval['tcp_err_mm_all'][i], i))
-    scores.sort(reverse = True)
-    showcase_ids = [idx for _, idx in scores[:5]]
-    if len(showcase_ids) < 5:
-        fallback = list(range(targets.shape[0]))
-        for idx in fallback:
-            if idx not in showcase_ids:
-                showcase_ids.append(idx)
-            if len(showcase_ids) == 5:
-                break
-
-    print(f"\nRendering real-robot Franka Emika Panda MuJoCo visualizations to {results_dir} ...")
-    mujoco, model, data, renderer, mocap_ids = build_panda_mujoco_renderer(
-        num_obstacles = num_obstacles, max_trail = 24, width = 640, height = 480
-    )
-
-    def get_best_in_pop(pop_tensor, prob_idx):
-        p_single = pop_tensor[prob_idx:prob_idx + 1]
-        obj_single = make_ik_objective(
-            fk,
-            targets[prob_idx:prob_idx + 1],
-            obs_c[prob_idx:prob_idx + 1],
-            obs_r[prob_idx:prob_idx + 1]
-        )
-        with torch.no_grad():
-            f_v = obj_single(p_single)[0]
-            b_i = f_v.argmin().item()
-            q_best = p_single[0, b_i]
-            tcp, _, pts = fk(q_best.unsqueeze(0))
-            err_mm = torch.linalg.norm(tcp[0] - targets[prob_idx]).item() * 1000.0
-            d_o = torch.linalg.norm(pts[0].unsqueeze(-2) - obs_c[prob_idx].unsqueeze(0), dim = -1)
-            clr_mm = (d_o - (obs_r[prob_idx].unsqueeze(0) + LINK_RADIUS)).amin().item() * 1000.0
-        return q_best.cpu().numpy(), tcp[0].cpu().numpy(), err_mm, clr_mm
-
-    # -------------------------------------------------------------------------
-    # Visual 1: Before vs After Training (3 unseen targets x 3 columns)
-    # -------------------------------------------------------------------------
-    fig, axes = plt.subplots(3, 3, figsize = (15.5, 11.5), dpi = 160)
-    fig.patch.set_facecolor('#0d1117')
-
-    col_titles = [
-        'Initial Pose (Iter 0)',
-        'Untrained FlowOptimizer (Iter 10)',
-        'Trained FlowOptimizer (Iter 10)'
-    ]
-
-    for row, pid in enumerate(showcase_ids[:3]):
-        tgt_np = targets[pid].cpu().numpy()
-        oc_np = obs_c[pid].cpu().numpy()
-        or_np = obs_r[pid].cpu().numpy()
-
-        # Choose viewing azimuth angled cleanly toward target
-        az = 130.0 if tgt_np[1] >= 0 else 50.0
-
-        q_init, tcp_init, err_init, clr_init = get_best_in_pop(z0_test, pid)
-        q_unt, tcp_unt, err_unt, clr_unt = get_best_in_pop(untrained_final, pid)
-        q_trn, tcp_trn, err_trn, clr_trn = get_best_in_pop(trained_final, pid)
-
-        # Collect EE trajectory trail for trained rollout
-        trail = []
-        for step_pop in trained_traj:
-            _, tcp_k, _, _ = get_best_in_pop(step_pop, pid)
-            trail.append(tcp_k)
-
-        triplets = [
-            (q_init, tcp_init, err_init, clr_init, None, '#94a3b8'),
-            (q_unt,  tcp_unt,  err_unt,  clr_unt,  None, '#f87171'),
-            (q_trn,  tcp_trn,  err_trn,  clr_trn,  trail, '#4ade80'),
-        ]
-
-        for col, (q_c, tcp_c, err_c, clr_c, tr_c, color) in enumerate(triplets):
-            img = render_panda_frame(
-                mujoco, model, data, renderer, mocap_ids,
-                q_c, tgt_np, oc_np, or_np, tcp_pos = tcp_c, trail_pts = tr_c, azimuth = az
-            )
-            ax = axes[row, col]
-            ax.imshow(img)
-            ax.set_xticks([])
-            ax.set_yticks([])
-            for sp in ax.spines.values():
-                sp.set_edgecolor(color)
-                sp.set_linewidth(2.0 if col == 2 else 1.0)
-            if row == 0:
-                ax.set_title(col_titles[col], color = 'white', fontsize = 13, fontweight = 'bold', pad = 8)
-            status = 'CLEAR' if clr_c >= -5.0 else 'COLLISION'
-            ax.text(
-                0.03, 0.04,
-                f'Target #{row + 1} | TCP Error: {err_c:.1f} mm | Obstacle: {status} ({clr_c:+.0f} mm)',
-                transform = ax.transAxes,
-                color = 'white',
-                fontsize = 9.5,
-                fontweight = 'bold',
-                bbox = dict(boxstyle = 'round,pad=0.35', facecolor = '#0d1117', edgecolor = color, alpha = 0.85)
-            )
-
-    fig.suptitle(
-        'Franka Emika Panda (7-DoF) Real-Robot IK + Obstacle Avoidance — FlowOptimizer (Before vs. After Training)',
-        color = 'white', fontsize = 15, fontweight = 'bold', y = 0.98
-    )
-    plt.tight_layout(rect = [0, 0, 1, 0.96])
-    before_after_path = results_dir / 'panda_ik_before_vs_after.png'
-    fig.savefig(before_after_path, facecolor = fig.get_facecolor())
-    plt.close(fig)
-
-    # -------------------------------------------------------------------------
-    # Visual 2: Unfolded Iteration Progression Filmstrip (k = 0, 1, 2, 4, 7, 10)
-    # -------------------------------------------------------------------------
-    pid0 = showcase_ids[0]
-    tgt_np = targets[pid0].cpu().numpy()
-    oc_np = obs_c[pid0].cpu().numpy()
-    or_np = obs_r[pid0].cpu().numpy()
-    az0 = 132.0 if tgt_np[1] >= 0 else 48.0
-
-    K = len(trained_traj) - 1
-    film_iters = sorted(set([0, 1, 2, min(4, K), min(7, K), K]))
-    while len(film_iters) < 6 and len(film_iters) <= K:
-        for cand in range(K + 1):
-            if cand not in film_iters:
-                film_iters.append(cand)
-                break
-    film_iters = sorted(film_iters)[:6]
-
-    fig, axes = plt.subplots(2, 3, figsize = (15.5, 8.6), dpi = 160)
-    fig.patch.set_facecolor('#0d1117')
-    trail_so_far = []
-    for k_all in range(K + 1):
-        _, tcp_k, _, _ = get_best_in_pop(trained_traj[k_all], pid0)
-        trail_so_far.append(tcp_k)
-
-    for ax, k in zip(axes.flat, film_iters):
-        q_k, tcp_k, err_k, clr_k = get_best_in_pop(trained_traj[k], pid0)
-        img = render_panda_frame(
-            mujoco, model, data, renderer, mocap_ids,
-            q_k, tgt_np, oc_np, or_np, tcp_pos = tcp_k, trail_pts = trail_so_far[:k + 1], azimuth = az0
-        )
-        ax.imshow(img)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        border_c = '#4ade80' if err_k < 15.0 and clr_k >= -5.0 else '#38bdf8'
-        for sp in ax.spines.values():
-            sp.set_edgecolor(border_c)
-            sp.set_linewidth(1.8)
-        ax.set_title(
-            f'Unfolded Flow Iter k = {k}   |   TCP Error: {err_k:.1f} mm',
-            color = 'white', fontsize = 11.5, fontweight = 'bold', pad = 6
-        )
-
-    fig.suptitle(
-        'Deep Unfolded FlowOptimizer Trajectory on Real Franka Panda (Green: Target, Red: Obstacles, Gold: EE Flow Path)',
-        color = 'white', fontsize = 14, fontweight = 'bold', y = 0.98
-    )
-    plt.tight_layout(rect = [0, 0, 1, 0.95])
-    prog_path = results_dir / 'panda_ik_unfold_progression.png'
-    fig.savefig(prog_path, facecolor = fig.get_facecolor())
-    plt.close(fig)
-
-    # -------------------------------------------------------------------------
-    # Visual 3: Multimodal Redundant 7-DoF Solutions from the SAME Population
-    # -------------------------------------------------------------------------
-    pop_pid = trained_final[pid0]  # (P, 7)
-    with torch.no_grad():
-        p_all, _, pts_all = fk(pop_pid)
-        errs_all = torch.linalg.norm(p_all - targets[pid0], dim = -1) * 1000.0
-        d_o_all = torch.linalg.norm(pts_all.unsqueeze(-2) - obs_c[pid0].unsqueeze(0).unsqueeze(0), dim = -1)
-        clr_all = (d_o_all - (obs_r[pid0].unsqueeze(0).unsqueeze(0) + LINK_RADIUS)).amin(dim = (-1, -2)) * 1000.0
-
-    # Pick 4 maximally diverse low-error configurations from the 20-member final population (farthest-point selection)
-    good_mask = (errs_all <= max(25.0, float(errs_all.quantile(0.5).item()))) & (clr_all >= -5.0)
-    good_idxs = torch.where(good_mask)[0].tolist()
-    if len(good_idxs) < 4:
-        good_idxs = torch.argsort(errs_all)[:min(8, pop_pid.shape[0])].tolist()
-
-    selected = [int(torch.argmin(errs_all).item())]
-    while len(selected) < 4 and len(selected) < len(good_idxs):
-        best_c, best_d = None, -1.0
-        for c in good_idxs:
-            if c in selected:
-                continue
-            d_min = min(float(torch.linalg.norm(pop_pid[c] - pop_pid[s]).item()) for s in selected)
-            if d_min > best_d:
-                best_d, best_c = d_min, c
-        if best_c is None:
-            break
-        selected.append(best_c)
-
-    fig, axes = plt.subplots(1, len(selected), figsize = (16, 4.4), dpi = 160)
-    fig.patch.set_facecolor('#0d1117')
-    for idx_plot, (ax, member_i) in enumerate(zip(axes, selected)):
-        q_m = pop_pid[member_i].cpu().numpy()
-        tcp_m = p_all[member_i].cpu().numpy()
-        err_m = errs_all[member_i].item()
-        clr_m = clr_all[member_i].item()
-        img = render_panda_frame(
-            mujoco, model, data, renderer, mocap_ids,
-            q_m, tgt_np, oc_np, or_np, tcp_pos = tcp_m, azimuth = az0
-        )
-        ax.imshow(img)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for sp in ax.spines.values():
-            sp.set_edgecolor('#a78bfa')
-            sp.set_linewidth(1.8)
-        ax.set_title(
-            f'Population Member #{member_i}\nErr: {err_m:.1f} mm | Clr: {clr_m:+.0f} mm',
-            color = 'white', fontsize = 10.5, fontweight = 'bold'
-        )
-
-    fig.suptitle(
-        'Multimodal Redundant 7-DoF IK Captured in One FlowOptimizer Population (Same Target & Obstacles)',
-        color = 'white', fontsize = 13.5, fontweight = 'bold', y = 0.98
-    )
-    plt.tight_layout(rect = [0, 0, 1, 0.90])
-    multimodal_path = results_dir / 'panda_ik_multimodal_population.png'
-    fig.savefig(multimodal_path, facecolor = fig.get_facecolor())
-    plt.close(fig)
-
-    # -------------------------------------------------------------------------
-    # Visual 4: Learning Curves, Baseline Convergence & Error Distribution
-    # -------------------------------------------------------------------------
-    fig, axes = plt.subplots(1, 3, figsize = (17.0, 5.0), dpi = 160)
-    fig.patch.set_facecolor('#0d1117')
-    for ax in axes:
-        ax.set_facecolor('#161b22')
-        ax.tick_params(colors = '#c9d1d9')
-        for sp in ax.spines.values():
-            sp.set_color('#30363d')
-        ax.grid(True, alpha = 0.22, color = '#8b949e')
-
-    # Panel A: Held-out Panda TCP Error (mm) over Fine-Tuning Steps
-    ax = axes[0]
-    ft_steps = history_logs['eval_steps']
-    ft_mean = history_logs['eval_mean_mm']
-    ft_med = history_logs['eval_median_mm']
-    ax.plot(ft_steps, ft_mean, color = '#38bdf8', lw = 2.4, marker = 'o', markersize = 4, label = 'Mean TCP Error (mm)')
-    ax.plot(ft_steps, ft_med, color = '#4ade80', lw = 2.4, marker = 's', markersize = 4, label = 'Median TCP Error (mm)')
-    ax.axhline(10.0, color = '#facc15', ls = '--', lw = 1.2, alpha = 0.8, label = '10 mm Precision Bar')
-    ax.set_yscale('log')
-    ax.set_xlabel('Training Step (0 = Untrained, Pre-train -> Deep Unfolding)', color = '#e6edf3', fontsize = 10.5)
-    ax.set_ylabel('Held-Out TCP Position Error (mm)', color = '#e6edf3', fontsize = 10.5)
-    ax.set_title('Real-Robot IK Learning Curve (100 Held-Out Tasks)', color = 'white', fontsize = 11.5, fontweight = 'bold')
-    ax.legend(facecolor = '#0d1117', edgecolor = '#30363d', labelcolor = 'white', fontsize = 9)
-
-    # Panel B: Iteration-by-iteration Convergence vs Baselines (Paper Fig. 4 style)
-    ax = axes[1]
-    palette = {
-        'FlowOptimizer (Trained)': ('#4ade80', '-', 2.8),
-        'FlowOptimizer (Pretrain)': ('#38bdf8', '--', 2.0),
-        'MS-Adam': ('#f97316', '-', 2.0),
-        'MS-GD': ('#e879f9', '-.', 1.8),
-        'CEM': ('#facc15', ':', 2.0),
-        'Random Search': ('#94a3b8', ':', 1.6),
-        'Untrained FlowOpt': ('#f87171', '--', 1.6),
-    }
-    for name, curve in bench_results['iter_curves_mm'].items():
-        c, ls, lw = palette.get(name, ('white', '-', 1.5))
-        ax.plot(range(len(curve)), curve, color = c, ls = ls, lw = lw, label = name)
-    ax.set_yscale('log')
-    ax.set_xlabel('Optimization Iteration k', color = '#e6edf3', fontsize = 10.5)
-    ax.set_ylabel('Median TCP Position Error (mm)', color = '#e6edf3', fontsize = 10.5)
-    ax.set_title('Convergence on Unseen 7-DoF Panda IK + Obstacles', color = 'white', fontsize = 11.5, fontweight = 'bold')
-    ax.legend(facecolor = '#0d1117', edgecolor = '#30363d', labelcolor = 'white', fontsize = 8.2, loc = 'lower left')
-
-    # Panel C: Final Error Distribution Histogram (Paper Fig. 4 bottom row)
-    ax = axes[2]
-    bins = np.logspace(np.log10(0.5), np.log10(600.0), 28)
-    for name in ['Untrained FlowOpt', 'CEM', 'MS-Adam (10 iters)', 'FlowOptimizer (Trained)']:
-        if name in bench_results['final_err_mm']:
-            vals = np.clip(bench_results['final_err_mm'][name], 0.5, 600.0)
-            c = palette.get(name.replace(' (10 iters)', ''), ('#f97316', '-', 2.0))[0]
-            ax.hist(vals, bins = bins, alpha = 0.50, label = name, color = c, edgecolor = '#0d1117')
-    ax.set_xscale('log')
-    ax.set_xlabel('Final TCP Error (mm, log scale)', color = '#e6edf3', fontsize = 10.5)
-    ax.set_ylabel('Number of Held-Out Tasks (out of 100)', color = '#e6edf3', fontsize = 10.5)
-    ax.set_title('Final Error Distribution at Same Iteration Budget', color = 'white', fontsize = 11.5, fontweight = 'bold')
-    ax.legend(facecolor = '#0d1117', edgecolor = '#30363d', labelcolor = 'white', fontsize = 8.5)
-
-    plt.tight_layout()
-    curves_path = results_dir / 'panda_ik_learning_curves.png'
-    fig.savefig(curves_path, facecolor = fig.get_facecolor())
-    plt.close(fig)
-
-    # -------------------------------------------------------------------------
-    # Visual 5: Real-Robot MuJoCo Video (MP4 + GIF)
-    #   Part A: Side-by-side Before Training vs After Training rollout
-    #   Part B: Multi-target live reaching showcase across 4 unseen targets
-    # -------------------------------------------------------------------------
-    video_frames = []
-
-    # Part A: Split-screen Before vs After on showcase target #0
-    pid = showcase_ids[0]
-    tgt_np = targets[pid].cpu().numpy()
-    oc_np = obs_c[pid].cpu().numpy()
-    or_np = obs_r[pid].cpu().numpy()
-    az = 132.0 if tgt_np[1] >= 0 else 48.0
-
-    # Extract per-iteration best poses for untrained and trained
-    unt_qs = [get_best_in_pop(p, pid) for p in untrained_traj]
-    trn_qs = [get_best_in_pop(p, pid) for p in trained_traj]
-
-    # Smooth interpolation between unfolded iterations so motion is fluid at 20 FPS
-    sub_steps = 4
-    trn_trail = []
-    for k in range(len(trn_qs) - 1):
-        q_u0, _, _, _ = unt_qs[k]
-        q_u1, _, _, _ = unt_qs[k + 1]
-        q_t0, _, _, _ = trn_qs[k]
-        q_t1, _, _, _ = trn_qs[k + 1]
-
-        for s in range(sub_steps):
-            a = s / sub_steps
-            q_u = (1.0 - a) * q_u0 + a * q_u1
-            q_t = (1.0 - a) * q_t0 + a * q_t1
-
-            with torch.no_grad():
-                tcp_u, _, _ = fk(torch.tensor(q_u, device = device, dtype = torch.float32).unsqueeze(0))
-                tcp_t, _, pts_t = fk(torch.tensor(q_t, device = device, dtype = torch.float32).unsqueeze(0))
-                err_u = torch.linalg.norm(tcp_u[0] - targets[pid]).item() * 1000.0
-                err_t = torch.linalg.norm(tcp_t[0] - targets[pid]).item() * 1000.0
-                d_o = torch.linalg.norm(pts_t[0].unsqueeze(-2) - obs_c[pid].unsqueeze(0), dim = -1)
-                clr_t = (d_o - (obs_r[pid].unsqueeze(0) + LINK_RADIUS)).amin().item() * 1000.0
-
-            if s == 0:
-                trn_trail.append(tcp_t[0].cpu().numpy())
-
-            f_left = render_panda_frame(
-                mujoco, model, data, renderer, mocap_ids,
-                q_u, tgt_np, oc_np, or_np, tcp_pos = tcp_u[0].cpu().numpy(), azimuth = az
-            )
-            f_left = annotate_frame_pil(
-                f_left,
-                f'BEFORE TRAINING — Untrained FlowOptimizer (Iter {k}/{K})',
-                f'TCP Error: {err_u:.1f} mm',
-                badge_color = (220, 38, 38)
-            )
-
-            f_right = render_panda_frame(
-                mujoco, model, data, renderer, mocap_ids,
-                q_t, tgt_np, oc_np, or_np, tcp_pos = tcp_t[0].cpu().numpy(), trail_pts = trn_trail[-24:], azimuth = az
-            )
-            f_right = annotate_frame_pil(
-                f_right,
-                f'AFTER TRAINING — Trained FlowOptimizer (Iter {k}/{K})',
-                f'TCP Error: {err_t:.1f} mm | Obstacle Clearance: {clr_t:+.0f} mm',
-                badge_color = (22, 163, 74)
-            )
-
-            video_frames.append(np.concatenate([f_left, f_right], axis = 1))
-
-    # Hold final split-screen comparison for 1.5 seconds (30 frames)
-    q_uf, tcp_uf, err_uf, _ = unt_qs[-1]
-    q_tf, tcp_tf, err_tf, clr_tf = trn_qs[-1]
-    trn_trail.append(tcp_tf)
-    f_l = annotate_frame_pil(
-        render_panda_frame(mujoco, model, data, renderer, mocap_ids, q_uf, tgt_np, oc_np, or_np, tcp_pos = tcp_uf, azimuth = az),
-        f'BEFORE TRAINING — Final Pose (Iter {K}/{K})',
-        f'TCP Error: {err_uf:.1f} mm  (Failed to reach target)',
-        badge_color = (220, 38, 38)
-    )
-    f_r = annotate_frame_pil(
-        render_panda_frame(mujoco, model, data, renderer, mocap_ids, q_tf, tgt_np, oc_np, or_np, tcp_pos = tcp_tf, trail_pts = trn_trail[-24:], azimuth = az),
-        f'AFTER TRAINING — Final Pose (Iter {K}/{K})',
-        f'TCP Error: {err_tf:.1f} mm | Obstacle Clearance: {clr_tf:+.0f} mm (Solved!)',
-        badge_color = (22, 163, 74)
-    )
-    final_split = np.concatenate([f_l, f_r], axis = 1)
-    for _ in range(26):
-        video_frames.append(final_split)
-
-    # Part B: Multi-target showcase (trained FlowOptimizer solving 4 held-out targets sequentially!)
-    for t_idx, pid_m in enumerate(showcase_ids[:4]):
-        tgt_m = targets[pid_m].cpu().numpy()
-        oc_m = obs_c[pid_m].cpu().numpy()
-        or_m = obs_r[pid_m].cpu().numpy()
-        az_m = 132.0 if tgt_m[1] >= 0 else 48.0
-
-        # Left camera: front-3/4 view; Right camera: side/top orthogonal view so 3D obstacle avoidance is crystal clear!
-        az_alt = az_m - 75.0
-        step_qs = [get_best_in_pop(p, pid_m) for p in trained_traj]
-        m_trail = []
-
-        for k in range(len(step_qs) - 1):
-            q0_m, _, _, _ = step_qs[k]
-            q1_m, _, _, _ = step_qs[k + 1]
-            for s in range(3):
-                a = s / 3.0
-                q_c = (1.0 - a) * q0_m + a * q1_m
-                with torch.no_grad():
-                    tcp_c, _, pts_c = fk(torch.tensor(q_c, device = device, dtype = torch.float32).unsqueeze(0))
-                    err_c = torch.linalg.norm(tcp_c[0] - targets[pid_m]).item() * 1000.0
-                    d_o = torch.linalg.norm(pts_c[0].unsqueeze(-2) - obs_c[pid_m].unsqueeze(0), dim = -1)
-                    clr_c = (d_o - (obs_r[pid_m].unsqueeze(0) + LINK_RADIUS)).amin().item() * 1000.0
-                if s == 0:
-                    m_trail.append(tcp_c[0].cpu().numpy())
-
-                v1 = annotate_frame_pil(
-                    render_panda_frame(mujoco, model, data, renderer, mocap_ids, q_c, tgt_m, oc_m, or_m, tcp_pos = tcp_c[0].cpu().numpy(), trail_pts = m_trail[-24:], azimuth = az_m),
-                    f'Franka Panda 7-DoF IK — Unseen Target {t_idx + 1}/4 (Front View)',
-                    f'FlowOptimizer Iter {k}/{K} | TCP Error: {err_c:.1f} mm | Clearance: {clr_c:+.0f} mm',
-                    badge_color = (56, 189, 248)
-                )
-                v2 = annotate_frame_pil(
-                    render_panda_frame(mujoco, model, data, renderer, mocap_ids, q_c, tgt_m, oc_m, or_m, tcp_pos = tcp_c[0].cpu().numpy(), trail_pts = m_trail[-24:], azimuth = az_alt, elevation = -30.0),
-                    f'3D Obstacle Avoidance (Alternate View)',
-                    f'Green: Target | Red: Obstacles | Gold: Learned Flow Trajectory',
-                    badge_color = (56, 189, 248)
-                )
-                video_frames.append(np.concatenate([v1, v2], axis = 1))
-
-        # Hold solved pose cleanly
-        qf_m, tcpf_m, errf_m, clrf_m = step_qs[-1]
-        m_trail.append(tcpf_m)
-        v1 = annotate_frame_pil(
-            render_panda_frame(mujoco, model, data, renderer, mocap_ids, qf_m, tgt_m, oc_m, or_m, tcp_pos = tcpf_m, trail_pts = m_trail[-24:], azimuth = az_m),
-            f'Franka Panda 7-DoF IK — Unseen Target {t_idx + 1}/4 SOLVED!',
-            f'Final TCP Error: {errf_m:.1f} mm | Obstacle Clearance: {clrf_m:+.0f} mm',
-            badge_color = (22, 163, 74)
-        )
-        v2 = annotate_frame_pil(
-            render_panda_frame(mujoco, model, data, renderer, mocap_ids, qf_m, tgt_m, oc_m, or_m, tcp_pos = tcpf_m, trail_pts = m_trail[-24:], azimuth = az_alt, elevation = -30.0),
-            f'3D Obstacle Avoidance — Collision-Free Reach Verified',
-            f'7-DoF Joint Limits Respected | 10 Flow Iterations',
-            badge_color = (22, 163, 74)
-        )
-        solved_frame = np.concatenate([v1, v2], axis = 1)
-        for _ in range(18):
-            video_frames.append(solved_frame)
+        left = draw_one(fu, tp, tr, look_u, az, dist_u, f"UNTRAINED HAND — P{wi + 1}/{fu['num_wps']} [{'MISSED' if fu['hold'] else 'SWITCHING'}]", (220, 38, 38))
+        right = draw_one(ft, tp, tr, look_t, az, 0.66, f"TRAINED HAND — P{wi + 1}/{ft['num_wps']} [{'LOCKED & PINCH' if locked else 'SWITCHING'}]", (22, 163, 74) if locked else (56, 189, 248))
+        video.append(np.concatenate([left, right], axis = 1))
 
     renderer.close()
+    out_path.parent.mkdir(parents = True, exist_ok = True)
+    imageio.mimsave(out_path, video, fps = 20, macro_block_size = None)
+    print(f'saved mp4 -> {out_path}')
 
-    mp4_path = results_dir / 'panda_ik_demo.mp4'
-    imageio.mimsave(mp4_path, video_frames, fps = 20, macro_block_size = None)
-
-    # Also save a compact half-res GIF for effortless viewing
-    from PIL import Image
-    gif_frames = [
-        np.asarray(Image.fromarray(f).resize((640, 240), Image.Resampling.LANCZOS))
-        for f in video_frames[::2]
-    ]
-    gif_path = results_dir / 'panda_ik_demo.gif'
-    imageio.mimsave(gif_path, gif_frames, fps = 10, loop = 0)
-
-    print(f"Saved visualizations:")
-    print(f"  - {before_after_path}")
-    print(f"  - {prog_path}")
-    print(f"  - {multimodal_path}")
-    print(f"  - {curves_path}")
-    print(f"  - {mp4_path}")
-    print(f"  - {gif_path}")
-
-
-# -----------------------------------------------------------------------------
-# Main Training, Benchmarking & Visualization Driver
-# -----------------------------------------------------------------------------
+# main
 
 def main(
-    pretrain_steps: int = 350,
-    finetune_steps: int = 550,
-    batch_size: int = 64,
+    pretrain_steps: int = 150,
+    finetune_steps: int = 900,
+    train_pool_size: int = 4096,
+    batch_size: int = 48,
     pop_size: int = 20,
     num_obstacles: int = 2,
+    min_obstacles: int | None = None,
+    demo_obstacles: int = 6,
     num_unfold_iters: int = 10,
-    num_shared_final_iters: int = 3,
-    ode_steps: int = 5,
-    dim: int = 128,
-    depth: int = 1,
-    heads: int = 4,
-    lr_pretrain: float = 5e-4,
-    lr_finetune: float = 3e-4,
-    gamma: int = 35,
-    alpha: float = 0.8,
-    softmin_temp: float = 0.02,
-    use_grad: bool = True,
-    dimension_agnostic: bool = False,
     num_test: int = 100,
-    eval_every: int = 50,
+    num_switch_points: int = 6,
     seed: int = 42,
-    results_dir: str = './results_ik',
-    checkpoint_path: str = './checkpoints_ik/flow_optimizer_panda_ik.pt',
-    render: bool = True
+    checkpoint_path: str = './ik.pt',
+    load_checkpoint: str | None = None,
+    demo_path: str = './assets/panda_ik_demo.mp4',
+    render: bool = True,
 ):
+    assert num_obstacles >= 0 and demo_obstacles >= 0 and (not exists(min_obstacles) or 0 <= min_obstacles <= num_obstacles)
     torch.manual_seed(seed)
     np.random.seed(seed)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
-    device = torch.device(
-        'cuda' if torch.cuda.is_available() else
-        'mps' if torch.backends.mps.is_available() else
-        'cpu'
-    )
-    print(f"=== FlowOptimizer Real-Robot Franka Emika Panda 7-DoF IK ===")
-    print(f"Device: {device} | Pop: {pop_size} | Unfold K={num_unfold_iters} (shared tail={num_shared_final_iters}) | ODE steps={ode_steps}")
+    dim, depth, heads, shared_tail, ode_steps = 128, 1, 4, 3, 3
+    ckpt = torch.load(load_checkpoint, map_location = device, weights_only = False) if exists(load_checkpoint) else None
+    if exists(ckpt):
+        cfg = ckpt.get('config', {})
+        dim, depth, heads = cfg.get('dim', dim), cfg.get('depth', depth), cfg.get('heads', heads)
+        num_unfold_iters, shared_tail, ode_steps = cfg.get('num_unfold_iters', num_unfold_iters), cfg.get('num_shared_final_iters', shared_tail), cfg.get('ode_steps', ode_steps)
 
-    fk = FrankaPandaKinematics().to(device)
-    bounds = (fk.q_low.to(device), fk.q_high.to(device))
+    fk = MuJoCoWarpPanda(num_obstacles = max(num_obstacles, demo_obstacles if render else 0), engine_worlds = batch_size * pop_size).to(device)
+    obs_desc = f'{min_obstacles}..{num_obstacles}' if exists(min_obstacles) and min_obstacles < num_obstacles else f'{num_obstacles}'
+    print(f'device={device} | mujoco_warp={fk.backend} | obstacles={obs_desc} | K={num_unfold_iters}')
 
-    # Fixed held-out test suite of 100 unseen 3D targets + obstacles
-    test_targets, test_obs_c, test_obs_r, test_q_star = sample_ik_problems(
-        fk, num_test, num_obstacles = num_obstacles, device = device, seed = seed + 9999
-    )
-    test_z0 = sample_initial_population(
-        fk, num_test, pop_size, device = device, seed = seed + 7777
-    )
-    test_obj_fn = make_ik_objective(fk, test_targets, test_obs_c, test_obs_r)
+    test_pos, test_rot, test_oc, test_or = sample_ik_problems(fk, num_test, num_obstacles = num_obstacles, device = device, seed = seed + 9999)
+    test_z0, test_obj = sample_pop(fk, num_test, pop_size, device, seed = seed + 7777), make_ik_objective(fk, test_pos, test_rot, test_oc, test_or)
 
     flow_opt = FlowOptimizer(
-        dim_in = None if dimension_agnostic else 7,
-        dim = dim,
-        depth = depth,
-        heads = heads,
-        mlp_depth = 3,
-        num_unfold_iters = num_unfold_iters,
-        num_shared_final_iters = num_shared_final_iters,
-        ode_steps = ode_steps,
-        history_len = 3,
-        use_grad = use_grad,
-        dimension_agnostic = dimension_agnostic,
-        alpha = alpha,
-        softmin_temp = softmin_temp,
-        bounds = bounds,
-        velocity_clip = 4.0
+        dim_in = 7, dim = dim, depth = depth, heads = heads, mlp_depth = 3,
+        num_unfold_iters = num_unfold_iters, num_shared_final_iters = shared_tail, ode_steps = ode_steps,
+        history_len = 3, use_grad = True, alpha = 0.85, softmin_temp = 0.003,
+        bounds = (fk.q_low.to(device), fk.q_high.to(device)), velocity_clip = 4.0
     ).to(device)
 
-    # Snapshot untrained model for direct Before vs After comparison
-    from copy import deepcopy
     untrained_opt = deepcopy(flow_opt).eval()
-
-    # Initial (untrained) evaluation
-    init_metrics = evaluate_ik_solutions(fk, test_z0, test_targets, test_obs_c, test_obs_r, test_obj_fn)
     with torch.no_grad():
-        untrained_pop, untrained_traj = untrained_opt.optimize(test_z0, test_obj_fn, return_trajectory = True)
-    untrained_metrics = evaluate_ik_solutions(fk, untrained_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn)
+        um = eval_ik(fk, untrained_opt.optimize(test_z0, test_obj), test_pos, test_rot, test_oc, test_or, test_obj)
+    print(f"[untrained K={num_unfold_iters}] med={um['med_mm']:.1f} mm | rot={um['med_deg']:.1f} deg | coll_free={um['coll_free']:.1f}% | 6dof_ok={um['ok_6dof']:.1f}%")
 
-    print(f"\n[Initial Pop k=0]       Mean Err: {init_metrics['mean_err_mm']:.1f} mm | Median: {init_metrics['median_err_mm']:.1f} mm | Obj: {init_metrics['mean_obj']:.4f}")
-    print(f"[Untrained FlowOpt K={num_unfold_iters}] Mean Err: {untrained_metrics['mean_err_mm']:.1f} mm | Median: {untrained_metrics['median_err_mm']:.1f} mm | CollFree: {untrained_metrics['collision_free_pct']:.1f}% | Success<10mm: {untrained_metrics['success_10mm_pct']:.1f}%")
+    if exists(ckpt):
+        flow_opt.load_state_dict(ckpt['model_state_dict'])
+        flow_opt.eval()
+    else:
+        pool = sample_ik_problems(fk, train_pool_size, num_obstacles = num_obstacles, min_obstacles = min_obstacles, device = device, seed = seed + 1234)
+        next_batch = lambda: tuple(t[torch.randint(0, train_pool_size, (batch_size,), device = device)] for t in pool)
 
-    history_logs = {
-        'pretrain_loss': [],
-        'finetune_loss': [],
-        'eval_steps': [0],
-        'eval_mean_mm': [untrained_metrics['mean_err_mm']],
-        'eval_median_mm': [untrained_metrics['median_err_mm']],
-        'eval_success_10mm': [untrained_metrics['success_10mm_pct']],
-    }
-
-    # -------------------------------------------------------------------------
-    # Phase 1: Simulation-Free Flow Matching Pre-Training (Algorithm 1)
-    # -------------------------------------------------------------------------
-    print(f"\n--- Phase 1: Simulation-Free Flow Matching Pre-Training ({pretrain_steps} steps) ---")
-    t_start = time.perf_counter()
-    opt_pre = Adam(flow_opt.model.parameters(), lr = lr_pretrain)
-    sched_pre = CosineAnnealingLR(opt_pre, T_max = max(pretrain_steps, 1), eta_min = lr_pretrain * 0.1)
-
-    flow_opt.train()
-    pbar = tqdm(range(1, pretrain_steps + 1), desc = 'Phase 1 (Flow Matching)')
-    for step in pbar:
-        opt_pre.zero_grad()
-
-        targets, obs_c, obs_r, _ = sample_ik_problems(fk, batch_size, num_obstacles = num_obstacles, device = device)
-        obj_fn = make_ik_objective(fk, targets, obs_c, obs_r)
-
-        # Sample diverse source populations across coarse & fine scales (100% self-supervised)
-        spread = float(np.random.uniform(0.15, 0.75))
-        jitter = float(np.random.uniform(0.25, 0.90))
-        z0 = sample_initial_population(fk, batch_size, pop_size, device = device, spread = spread, center_jitter = jitter)
-
-        loss = flow_opt.flow_matching_loss(z0, obj_fn, gamma = gamma, use_ot_pairing = True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(flow_opt.model.parameters(), 1.0)
-        opt_pre.step()
-        sched_pre.step()
-
-        history_logs['pretrain_loss'].append(loss.item())
-        if step % 50 == 0 or step == pretrain_steps:
-            pbar.set_postfix(fm_loss = f'{loss.item():.4f}')
-
-    # Copy pre-trained base velocity field into all unfolded stages (Section 4.1)
-    flow_opt.init_unfolded_from_base()
-    pretrained_opt = deepcopy(flow_opt).eval()
-
-    with torch.no_grad():
-        pre_pop, pre_traj = pretrained_opt.optimize(test_z0, test_obj_fn, return_trajectory = True)
-    pre_metrics = evaluate_ik_solutions(fk, pre_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn)
-    print(
-        f"[After Phase 1 Pre-train ({time.perf_counter() - t_start:.1f}s)] "
-        f"Mean Err: {pre_metrics['mean_err_mm']:.1f} mm | Median: {pre_metrics['median_err_mm']:.1f} mm | "
-        f"CollFree: {pre_metrics['collision_free_pct']:.1f}% | Success<10mm: {pre_metrics['success_10mm_pct']:.1f}%"
-    )
-
-    history_logs['eval_steps'].append(pretrain_steps)
-    history_logs['eval_mean_mm'].append(pre_metrics['mean_err_mm'])
-    history_logs['eval_median_mm'].append(pre_metrics['median_err_mm'])
-    history_logs['eval_success_10mm'].append(pre_metrics['success_10mm_pct'])
-
-    # -------------------------------------------------------------------------
-    # Phase 2: End-to-End Deep Unfolded Fine-Tuning (Algorithm 2 + Appendix B.3)
-    # -------------------------------------------------------------------------
-    print(f"\n--- Phase 2: End-to-End Deep Unfolded Fine-Tuning ({finetune_steps} steps) ---")
-    t_ft = time.perf_counter()
-    opt_ft = Adam(flow_opt.parameters(), lr = lr_finetune)
-    sched_ft = CosineAnnealingLR(opt_ft, T_max = max(finetune_steps, 1), eta_min = lr_finetune * 0.05)
-
-    # Smooth sqrt transform on Eq. 36 objective drives meter-scale precision down to <5 mm
-    loss_transform = lambda f: torch.sqrt(f + 1e-8)
-
-    # Progressive schedule (Appendix B.3): first half trains stages sequentially, second half joint
-    prog_steps = finetune_steps // 2
-    n_stages = flow_opt.num_unique_models
-    stage_len = max(1, prog_steps // max(n_stages, 1))
-
-    best_med_err = float('inf')
-    best_state = None
-
-    pbar = tqdm(range(1, finetune_steps + 1), desc = 'Phase 2 (Deep Unfolding)')
-    for step in pbar:
+        # phase 1: simulation-free flow matching
+        opt_pre = AdamW(flow_opt.model.parameters(), lr = 1e-3, weight_decay = 1e-4)
+        sched_pre = CosineAnnealingLR(opt_pre, T_max = max(pretrain_steps, 1), eta_min = 1e-4)
         flow_opt.train()
-        opt_ft.zero_grad()
+        for _ in tqdm(range(pretrain_steps), desc = 'phase 1 (flow matching)'):
+            opt_pre.zero_grad()
+            spread = float(math.exp(np.random.uniform(math.log(0.12), math.log(0.75))))
+            z0 = sample_pop(fk, batch_size, pop_size, device, spread = spread, jitter = float(np.random.uniform(0.20, 0.85)), rand_frac = 0.25)
+            loss = flow_opt.flow_matching_loss(z0, make_ik_objective(fk, *next_batch()), gamma = 35, use_ot_pairing = True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(flow_opt.model.parameters(), 1.0)
+            opt_pre.step()
+            sched_pre.step()
 
-        targets, obs_c, obs_r, _ = sample_ik_problems(fk, batch_size, num_obstacles = num_obstacles, device = device)
-        obj_fn = make_ik_objective(fk, targets, obs_c, obs_r)
-        z0 = sample_initial_population(fk, batch_size, pop_size, device = device)
+        flow_opt.init_unfolded_from_base()
 
-        active_idx = min((step - 1) // stage_len, n_stages - 1) if step <= prog_steps else None
+        # phase 2: deep unfolded fine-tuning
+        opt_ft = AdamW(flow_opt.parameters(), lr = 1.2e-3, weight_decay = 1e-4)
+        sched_ft = CosineAnnealingLR(opt_ft, T_max = max(finetune_steps, 1), eta_min = 2.4e-5)
+        raw_w = [0.6 + 0.8 * (k / max(num_unfold_iters - 1, 1)) for k in range(num_unfold_iters)]
+        weights = [w / sum(raw_w) for w in raw_w]
+        best_obj, best_state = float('inf'), None
 
-        loss = flow_opt.unfold_loss(
-            z0,
-            obj_fn,
-            active_model_idx = active_idx,
-            alpha = alpha,
-            softmin_temp = softmin_temp,
-            loss_transform = loss_transform
-        )
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(flow_opt.parameters(), 1.0)
-        opt_ft.step()
-        sched_ft.step()
-
-        history_logs['finetune_loss'].append(loss.item())
-
-        if step % eval_every == 0 or step == finetune_steps:
-            flow_opt.eval()
-            with torch.no_grad():
-                eval_pop = flow_opt.optimize(test_z0, test_obj_fn)
-            m = evaluate_ik_solutions(fk, eval_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn)
-            history_logs['eval_steps'].append(pretrain_steps + step)
-            history_logs['eval_mean_mm'].append(m['mean_err_mm'])
-            history_logs['eval_median_mm'].append(m['median_err_mm'])
-            history_logs['eval_success_10mm'].append(m['success_10mm_pct'])
-
-            if m['median_err_mm'] < best_med_err:
-                best_med_err = m['median_err_mm']
-                best_state = deepcopy(flow_opt.state_dict())
-
-            pbar.set_postfix(
-                loss = f'{loss.item():.4f}',
-                med_mm = f"{m['median_err_mm']:.1f}",
-                mean_mm = f"{m['mean_err_mm']:.1f}",
-                ok10 = f"{m['success_10mm_pct']:.0f}%"
+        for step in tqdm(range(1, finetune_steps + 1), desc = 'phase 2 (deep unfolding)'):
+            flow_opt.train()
+            opt_ft.zero_grad()
+            loss = flow_opt.unfold_loss(
+                sample_pop(fk, batch_size, pop_size, device), make_ik_objective(fk, *next_batch()),
+                detach_between_iters = True, iter_weights = weights, alpha = 0.85,
+                softmin_temp = 0.003, loss_transform = lambda f: torch.sqrt(f + 1e-8)
             )
+            loss.backward()
+            nn.utils.clip_grad_norm_(flow_opt.parameters(), 1.0)
+            opt_ft.step()
+            sched_ft.step()
 
-    if best_state is not None:
-        flow_opt.load_state_dict(best_state)
-    flow_opt.eval()
+            if step % 100 == 0 or step == finetune_steps:
+                flow_opt.eval()
+                with torch.no_grad():
+                    m = eval_ik(fk, flow_opt.optimize(test_z0, test_obj), test_pos, test_rot, test_oc, test_or, test_obj)
+                if m['mean_obj'] < best_obj:
+                    best_obj, best_state = m['mean_obj'], deepcopy(flow_opt.state_dict())
+                tqdm.write(f"  [step {step:4d}/{finetune_steps}] med={m['med_mm']:5.2f} mm | rot={m['med_deg']:4.2f} deg | coll_free={m['coll_free']:5.1f}% | 6dof_ok={m['ok_6dof']:5.1f}%")
 
-    ckpt_p = Path(checkpoint_path)
-    ckpt_p.parent.mkdir(parents = True, exist_ok = True)
-    torch.save({
-        'model_state_dict': flow_opt.state_dict(),
-        'config': {
-            'dim_in': None if dimension_agnostic else 7,
-            'dim': dim,
-            'depth': depth,
-            'heads': heads,
-            'num_unfold_iters': num_unfold_iters,
-            'num_shared_final_iters': num_shared_final_iters,
-            'ode_steps': ode_steps,
-            'use_grad': use_grad,
-            'dimension_agnostic': dimension_agnostic,
-        }
-    }, ckpt_p)
-    print(f"Saved best checkpoint to {ckpt_p} (Phase 2 time: {time.perf_counter() - t_ft:.1f}s)")
+        if exists(best_state):
+            flow_opt.load_state_dict(best_state)
+        flow_opt.eval()
 
-    # -------------------------------------------------------------------------
-    # Comprehensive Benchmark vs Classical Optimizers on 100 Unseen Panda Tasks
-    # -------------------------------------------------------------------------
-    print(f"\n=== Benchmark on {num_test} Held-Out Real Franka Panda 7-DoF IK + Obstacle Tasks ===")
+        ckpt_p = Path(checkpoint_path)
+        ckpt_p.parent.mkdir(parents = True, exist_ok = True)
+        torch.save(dict(
+            model_state_dict = flow_opt.state_dict(),
+            config = dict(dim_in = 7, dim = dim, depth = depth, heads = heads, num_unfold_iters = num_unfold_iters, num_shared_final_iters = shared_tail, ode_steps = ode_steps, num_obstacles = num_obstacles, min_obstacles = min_obstacles)
+        ), ckpt_p)
+        print(f'saved checkpoint -> {ckpt_p}')
 
-    def eval_traj_curve(traj_list):
-        curve = []
-        for pop_k in traj_list:
-            m_k = evaluate_ik_solutions(fk, pop_k, test_targets, test_obs_c, test_obs_r, test_obj_fn)
-            curve.append(m_k['median_err_mm'])
-        return curve
-
-    def sync():
-        if device.type == 'cuda':
-            torch.cuda.synchronize()
-        elif device.type == 'mps':
-            torch.mps.synchronize()
-
-    # Trained FlowOptimizer (K=10 and extra steady-state K=15)
-    sync()
-    t0 = time.perf_counter()
     with torch.no_grad():
-        trn_pop, trn_traj = flow_opt.optimize(test_z0, test_obj_fn, return_trajectory = True)
-    sync()
-    t_flow_10 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync()
-    t0 = time.perf_counter()
-    with torch.no_grad():
-        trn_pop_15 = flow_opt.optimize(test_z0, test_obj_fn, num_iters = num_unfold_iters + 5)
-    sync()
-    t_flow_15 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    # Baselines at equal budget (K=10) and 5x budget (K=50)
-    sync(); t0 = time.perf_counter()
-    adam10_pop, adam10_traj = run_ms_adam(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters, lr = 0.15)
-    sync(); t_adam10 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync(); t0 = time.perf_counter()
-    adam50_pop, _ = run_ms_adam(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters * 5, lr = 0.15)
-    sync(); t_adam50 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync(); t0 = time.perf_counter()
-    gd10_pop, gd10_traj = run_ms_gd(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters, lr = 0.25)
-    sync(); t_gd10 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync(); t0 = time.perf_counter()
-    cem10_pop, cem10_traj = run_cem(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters)
-    sync(); t_cem10 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync(); t0 = time.perf_counter()
-    cem50_pop, _ = run_cem(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters * 5)
-    sync(); t_cem50 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    sync(); t0 = time.perf_counter()
-    rs10_pop, rs10_traj = run_random_search(test_z0, test_obj_fn, bounds, num_iters = num_unfold_iters)
-    sync(); t_rs10 = (time.perf_counter() - t0) * 1000.0 / num_test
-
-    rows = [
-        ('Initial Pop (k=0)',            init_metrics,                                                                               0.0),
-        ('Untrained FlowOpt (K=10)',     untrained_metrics,                                                                          t_flow_10),
-        ('Random Search (10 iters)',     evaluate_ik_solutions(fk, rs10_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),     t_rs10),
-        ('CEM (10 iters)',               evaluate_ik_solutions(fk, cem10_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),    t_cem10),
-        ('CEM (50 iters, 5x)',           evaluate_ik_solutions(fk, cem50_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),    t_cem50),
-        ('MS-GD (10 iters)',             evaluate_ik_solutions(fk, gd10_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),     t_gd10),
-        ('MS-Adam (10 iters)',           evaluate_ik_solutions(fk, adam10_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),   t_adam10),
-        ('MS-Adam (50 iters, 5x)',       evaluate_ik_solutions(fk, adam50_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),   t_adam50),
-        ('FlowOptimizer (Phase 1 only)', pre_metrics,                                                                                t_flow_10),
-        ('FlowOptimizer (Trained K=10)', evaluate_ik_solutions(fk, trn_pop, test_targets, test_obs_c, test_obs_r, test_obj_fn),      t_flow_10),
-        ('FlowOptimizer (Trained K=15)', evaluate_ik_solutions(fk, trn_pop_15, test_targets, test_obs_c, test_obs_r, test_obj_fn),   t_flow_15),
-    ]
-
-    header = f"{'Method':<30} | {'Mean mm':>8} | {'Med mm':>7} | {'P90 mm':>7} | {'CollFree':>8} | {'<10mm':>6} | {'ObjRatio':>8} | {'ms/task':>7}"
-    print(header)
-    print('-' * len(header))
-    init_obj = init_metrics['mean_obj']
-    for name, m, ms in rows:
-        ratio = m['mean_obj'] / max(init_obj, 1e-8)
-        print(
-            f"{name:<30} | {m['mean_err_mm']:8.2f} | {m['median_err_mm']:7.2f} | {m['p90_err_mm']:7.2f} | "
-            f"{m['collision_free_pct']:7.1f}% | {m['success_10mm_pct']:5.1f}% | {ratio:8.4f} | {ms:7.2f}"
-        )
-
-    bench_results = {
-        'iter_curves_mm': {
-            'Untrained FlowOpt': eval_traj_curve(untrained_traj),
-            'Random Search': eval_traj_curve(rs10_traj),
-            'CEM': eval_traj_curve(cem10_traj),
-            'MS-GD': eval_traj_curve(gd10_traj),
-            'MS-Adam': eval_traj_curve(adam10_traj),
-            'FlowOptimizer (Pretrain)': eval_traj_curve(pre_traj),
-            'FlowOptimizer (Trained)': eval_traj_curve(trn_traj),
-        },
-        'final_err_mm': {
-            'Untrained FlowOpt': untrained_metrics['tcp_err_mm_all'],
-            'CEM': rows[3][1]['tcp_err_mm_all'],
-            'MS-Adam (10 iters)': rows[6][1]['tcp_err_mm_all'],
-            'FlowOptimizer (Trained)': rows[9][1]['tcp_err_mm_all'],
-        }
-    }
+        m10 = eval_ik(fk, flow_opt.optimize(test_z0, test_obj), test_pos, test_rot, test_oc, test_or, test_obj)
+        m15 = eval_ik(fk, flow_opt.optimize(test_z0, test_obj, num_iters = num_unfold_iters + 5), test_pos, test_rot, test_oc, test_or, test_obj)
+    print(f"[trained K={num_unfold_iters}]   med={m10['med_mm']:.2f} mm (mean={m10['mean_mm']:.2f}) | rot={m10['med_deg']:.2f} deg | coll_free={m10['coll_free']:.1f}% | 6dof_ok={m10['ok_6dof']:.1f}%")
+    print(f"[trained K={num_unfold_iters + 5}]   med={m15['med_mm']:.2f} mm (mean={m15['mean_mm']:.2f}) | rot={m15['med_deg']:.2f} deg | coll_free={m15['coll_free']:.1f}% | 6dof_ok={m15['ok_6dof']:.1f}%")
 
     if render:
-        generate_visualizations(
-            results_dir = Path(results_dir),
-            fk = fk,
-            untrained_opt = untrained_opt,
-            trained_opt = flow_opt,
-            test_data = {
-                'targets': test_targets,
-                'obs_centers': test_obs_c,
-                'obs_radii': test_obs_r,
-                'z0': test_z0,
-                'q_star': test_q_star,
-            },
-            history_logs = history_logs,
-            bench_results = bench_results,
-            num_obstacles = num_obstacles
-        )
-
+        scene = sample_switching_scene(fk, num_points = num_switch_points, num_obstacles = demo_obstacles, seed = seed + 2026)
+        unt_frames = rollout_switching(fk, untrained_opt, scene, pop_size = pop_size, ik_iters = num_unfold_iters + 5, seed = seed + 2026)
+        trn_frames = rollout_switching(fk, flow_opt, scene, pop_size = pop_size, ik_iters = num_unfold_iters + 5, seed = seed + 2026)
+        render_closeup_mp4(scene, unt_frames, trn_frames, Path(demo_path))
 
 if __name__ == '__main__':
     fire.Fire(main)

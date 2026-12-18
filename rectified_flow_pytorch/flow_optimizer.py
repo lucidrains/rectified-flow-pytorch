@@ -937,6 +937,7 @@ class FlowOptimizer(Module):
         *,
         num_iters: int | None = None,
         active_model_idx: int | None = None,
+        detach_between_iters: bool = False,
         iter_weights = None,
         alpha: float | None = None,
         softmin_temp: float | None = None,
@@ -952,6 +953,10 @@ class FlowOptimizer(Module):
         When `active_model_idx` is set (progressive training, Appendix B.3), earlier iteration
         models run under stop-gradient and optimization runs up to the iterations covered by
         `active_model_idx`.
+
+        When `detach_between_iters=True`, `pop` and `history` are detached between outer
+        iterations so every unfolded stage trains simultaneously with unbiased first-order
+        gradients when `backprop_through_context_grad=False`.
         """
         alpha = default(alpha, self.alpha)
         softmin_temp = default(softmin_temp, self.softmin_temp)
@@ -965,7 +970,11 @@ class FlowOptimizer(Module):
             total_iters = default(num_iters, self.num_unfold_iters)
 
         if not exists(iter_weights):
-            weights = [1.0 / total_iters] * total_iters
+            active_count = sum(
+                1 for k in range(total_iters)
+                if not (exists(active_model_idx) and min(k, self.num_unique_models - 1) < active_model_idx)
+            )
+            weights = [1.0 / max(active_count, 1)] * total_iters
         else:
             weights = iter_weights
             assert len(weights) == total_iters
@@ -993,6 +1002,11 @@ class FlowOptimizer(Module):
                 pop = pop.detach()
                 history = history.detach()
             else:
+                if detach_between_iters and k > 0:
+                    pop = pop.detach()
+                    if exists(history):
+                        history = history.detach()
+
                 pop, history = self.step(
                     pop,
                     obj_fn,

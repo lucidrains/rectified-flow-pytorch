@@ -38,3 +38,9 @@ from rectified_flow_pytorch.xm_wrapper import XMWrapper, sample_antithetic_noise
 from rectified_flow_pytorch.xm_refinement_wrapper import XMRefinementWrapper, XMRefinementInfo
 
 from rectified_flow_pytorch.patch_zscore import PatchZScore, PatchZScoreFlow
+
+from rectified_flow_pytorch.flow_optimizer import (
+    FlowOptimizer,
+    PopulationVelocityField,
+    DimensionAgnosticVelocityField
+)

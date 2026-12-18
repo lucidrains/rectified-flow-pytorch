@@ -110,6 +110,12 @@ Then
 $ python train_oxford.py
 ```
 
+## Experiments
+
+<img src="./assets/panda_ik_demo.webp" width="100%"></img>
+
+*`FlowOptimizer` for 7-DoF Franka Panda IK + obstacle avoidance ([train_ik.py](./train_ik.py))*
+
 ## Citations
 
 ```bibtex

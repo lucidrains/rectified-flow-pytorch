@@ -135,11 +135,19 @@ def test_flow_optimizer_two_phase_training_and_modes(use_grad, use_base_sampler)
     for p0, p1 in zip(opt.velocity_fields[0].parameters(), opt.velocity_fields[1].parameters()):
         assert torch.equal(p0, p1)
 
-    # Phase 2: progressive and full deep unfolding
+    # Phase 2: progressive, detached per-iteration, and full deep unfolding
     prog_loss = opt.unfold_loss(pop, obj_fn, active_model_idx = 1)
     prog_loss.backward()
     assert all(p.grad is None for p in opt.velocity_fields[0].parameters())
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in opt.velocity_fields[1].parameters())
+    opt.zero_grad()
+
+    detached_loss = opt.unfold_loss(pop, obj_fn, detach_between_iters = True)
+    detached_loss.backward()
+    assert all(
+        any(p.grad is not None and p.grad.abs().sum() > 0 for p in field.parameters())
+        for field in opt.velocity_fields
+    )
     opt.zero_grad()
 
     full_loss, traj = opt.unfold_loss(pop, obj_fn, return_trajectory = True)
