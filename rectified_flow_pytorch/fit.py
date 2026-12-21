@@ -10,6 +10,7 @@ import einx
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 
+from rotary_embedding_torch import RotaryEmbedding
 from x_transformers import Encoder
 
 # helpers
@@ -75,7 +76,8 @@ class FiT(Module):
         heads = 8,
         dim_head = 64,
         ff_mult = 4,
-        conv_pos_emb_depth = 2
+        conv_pos_emb_depth = 2,
+        use_axial_rotary_emb: bool | None = None
     ):
         super().__init__()
         self.dim = dim
@@ -91,10 +93,13 @@ class FiT(Module):
             nn.LayerNorm(dim)
         )
 
-        # positional embeddings via depthwise convolutions
+        # positional embeddings via depthwise convolutions or 2d axial rotary embeddings
 
-        self.pre_conv = DepthWiseConv2d(dim, depth = conv_pos_emb_depth)
-        self.post_conv = DepthWiseConv2d(dim, depth = conv_pos_emb_depth)
+        self.pre_conv = DepthWiseConv2d(dim, depth = conv_pos_emb_depth) if conv_pos_emb_depth > 0 else None
+        self.post_conv = DepthWiseConv2d(dim, depth = conv_pos_emb_depth) if conv_pos_emb_depth > 0 else None
+
+        use_axial_rotary_emb = default(use_axial_rotary_emb, conv_pos_emb_depth == 0)
+        self.axial_rotary_emb = RotaryEmbedding(dim_head // 2, freqs_for = 'pixel', max_freq = 256) if use_axial_rotary_emb else None
 
         time_dim = dim * 4
 
@@ -150,11 +155,19 @@ class FiT(Module):
 
         tokens = self.to_patch_embedding(x)
 
-        # pre-transformer depthwise convs for positional embeddings
+        # optional pre-transformer depthwise convs
 
-        tokens_spatial = rearrange(tokens, 'b (h w) d -> b d h w', h = grid_height, w = grid_width)
-        tokens_spatial = self.pre_conv(tokens_spatial)
-        tokens = rearrange(tokens_spatial, 'b d h w -> b (h w) d')
+        if exists(self.pre_conv):
+            tokens = rearrange(tokens, 'b (h w) d -> b d h w', h = grid_height, w = grid_width)
+            tokens = self.pre_conv(tokens)
+            tokens = rearrange(tokens, 'b d h w -> b (h w) d')
+
+        # optional 2d axial rotary embeddings
+
+        rotary_pos_emb = None
+        if exists(self.axial_rotary_emb):
+            freqs = rearrange(self.axial_rotary_emb.get_axial_freqs(grid_height, grid_width), 'h w d -> 1 (h w) d')
+            rotary_pos_emb = (freqs, 1.)
 
         # embed time
 
@@ -163,17 +176,19 @@ class FiT(Module):
         out = self.transformer(
             tokens,
             condition = cond_emb,
+            rotary_pos_emb = rotary_pos_emb,
             return_hiddens = return_hiddens
         )
 
         if return_hiddens:
             out, intermediates = out
 
-        # post-transformer depthwise convs for positional embeddings
+        # optional post-transformer depthwise convs
 
-        out_spatial = rearrange(out, 'b (h w) d -> b d h w', h = grid_height, w = grid_width)
-        out_spatial = self.post_conv(out_spatial)
-        out = rearrange(out_spatial, 'b d h w -> b (h w) d')
+        if exists(self.post_conv):
+            out = rearrange(out, 'b (h w) d -> b d h w', h = grid_height, w = grid_width)
+            out = self.post_conv(out)
+            out = rearrange(out, 'b d h w -> b (h w) d')
 
         # to pixels
 

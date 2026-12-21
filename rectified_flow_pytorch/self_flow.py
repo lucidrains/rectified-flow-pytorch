@@ -141,6 +141,8 @@ class SelfFlow(Module):
         data_shape = None,
         return_noise = False,
         model = None,
+        known_data = None,
+        known_mask = None,
         **kwargs
     ):
         model = default(model, 'teacher')
@@ -149,28 +151,46 @@ class SelfFlow(Module):
         selected_model = self.teacher_model if model == 'teacher' else self.model
 
         assert 1 <= steps <= self.max_timesteps
+        assert exists(known_data) == exists(known_mask), 'both `known_data` and `known_mask` must be provided together'
+
+        device = module_device(self.model)
+        inpaint = exists(known_data)
+
+        if inpaint:
+            known = self.normalize_data_fn(known_data.to(device))
+            batch_size, data_shape = known.shape[0], tuple(known.shape[1:])
+            patch_size = self.model.patch_size
+            grid_h, grid_w = known.shape[-2] // patch_size, known.shape[-1] // patch_size
+
+            patch_mask = known_mask.to(device = device, dtype = torch.bool)
+            if patch_mask.ndim == 2:
+                patch_mask = repeat(patch_mask, 'h w -> b h w', b = batch_size)
+            assert patch_mask.shape == (batch_size, grid_h, grid_w), f'known_mask shape {patch_mask.shape} must match ({batch_size}, {grid_h}, {grid_w})'
+
+            pixel_mask = repeat(patch_mask, 'b h w -> b 1 (h p1) (w p2)', p1 = patch_size, p2 = patch_size)
 
         data_shape = default(data_shape, self.data_shape)
         assert exists(data_shape), 'shape of the data must be passed in, or set at init or during training'
-
-        device = module_device(self.model)
 
         noise = torch.randn((batch_size, *data_shape), device = device)
         times = torch.linspace(0., 1., steps + 1, device = device)[:-1]
 
         delta_time = 1. / steps
-        x = noise
+        x = torch.where(pixel_mask, known, noise) if inpaint else noise
 
         for t in times:
-            t = repeat(t, '-> b', b = batch_size)
-            padded_t = pad_right_ndim_to(t, x.ndim)
-            time_kwarg = {self.times_cond_kwarg: t} if exists(self.times_cond_kwarg) else dict()
+            t_model = torch.where(patch_mask, 1., t) if inpaint else repeat(t, '-> b', b = batch_size)
+            time_kwarg = {self.times_cond_kwarg: t_model} if exists(self.times_cond_kwarg) else dict()
 
             model_output = selected_model(x, **time_kwarg, **kwargs)
             pred = model_output[0] if isinstance(model_output, tuple) else model_output
 
             if self.predict_clean:
+                padded_t = repeat(t_model, 'b h w -> b 1 (h p1) (w p2)', p1 = patch_size, p2 = patch_size) if inpaint else pad_right_ndim_to(t_model, x.ndim)
                 pred = (pred - x) / (1. - padded_t).clamp(min = self.eps)
+
+            if inpaint:
+                pred = pred.masked_fill(pixel_mask, 0.)
 
             x = x + delta_time * pred
 
