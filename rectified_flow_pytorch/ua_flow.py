@@ -81,7 +81,7 @@ class UAFlow(Module):
         denoised = noise
 
         def ode_fn(t, x_current):
-            time_b = t.expand(batch_size)
+            time_b = t.expand(batch_size).clone()
             time_kwarg = {self.times_cond_kwarg: time_b} if exists(self.times_cond_kwarg) else dict()
 
             def wrapped_model(x_in):

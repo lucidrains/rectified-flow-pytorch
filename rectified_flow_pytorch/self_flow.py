@@ -14,6 +14,7 @@ from torch_einops_utils import clamp, temp_eval, pad_right_ndim_to
 from torch_einops_utils.device import module_device
 
 from rectified_flow_pytorch.fit import FiT
+from rectified_flow_pytorch.nano_flow import jit_logit_normal_schedule, clean_to_flow
 
 # constants
 
@@ -58,6 +59,7 @@ class SelfFlow(Module):
         normalize_data_fn = identity,
         unnormalize_data_fn = identity,
         predict_clean = False,
+        clean_loss_in_flow_space = True,
         max_timesteps = 100,
         loss_fn = F.mse_loss,
         repr_loss_fn = cosine_sim_loss,
@@ -66,8 +68,8 @@ class SelfFlow(Module):
         num_patches: int | None = None,
         student_align_layer: float = 0.3,
         teacher_align_layer: float = 0.7,
-        schedule_fn = logit_normal_schedule,
-        eps = 1e-5,
+        schedule_fn = None,
+        eps = None,
         ema_kwargs: dict = dict()
     ):
         super().__init__()
@@ -93,15 +95,16 @@ class SelfFlow(Module):
         self.unnormalize_data_fn = unnormalize_data_fn
 
         self.predict_clean = predict_clean
+        self.clean_loss_in_flow_space = clean_loss_in_flow_space
         self.max_timesteps = max_timesteps
 
         assert 0. <= mask_ratio <= 1.
         self.mask_ratio = mask_ratio
         self.num_patches = num_patches
 
-        self.schedule_fn = schedule_fn
+        self.schedule_fn = default(schedule_fn, jit_logit_normal_schedule if predict_clean else logit_normal_schedule)
 
-        self.eps = eps
+        self.eps = default(eps, 5e-2 if predict_clean else 1e-5)
 
         assert 0. < student_align_layer < teacher_align_layer <= 1.
 
@@ -223,10 +226,6 @@ class SelfFlow(Module):
         teacher_time = self.schedule_fn((batch,), device = device)
         student_time = self.schedule_fn((batch,), device = device)
 
-        if self.predict_clean:
-            teacher_time = teacher_time * (1. - self.max_timesteps ** -1)
-            student_time = student_time * (1. - self.max_timesteps ** -1)
-
         # Because t=1 is clean data and t=0 is noise in this codebase (inverted from the paper),
         # torch.maximum correctly identifies the cleaner timestep of the two for the teacher.
 
@@ -267,12 +266,11 @@ class SelfFlow(Module):
             **kwargs
         )
 
-        if self.predict_clean:
-            pred = (pred - student_input) / (1. - times_student_pixel).clamp(min = self.eps)
+        if self.predict_clean and self.clean_loss_in_flow_space:
+            pred = clean_to_flow(pred, student_input, times_student_pixel, self.eps)
 
-        # main loss
-
-        flow_loss = self.loss_fn(flow, pred)
+        target = data if (self.predict_clean and not self.clean_loss_in_flow_space) else flow
+        flow_loss = self.loss_fn(target, pred)
 
         # representation alignment loss
 

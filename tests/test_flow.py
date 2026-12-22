@@ -352,3 +352,24 @@ def test_value_flow_co_flow_matching():
     # testing pure image-state sampling
     generated_images = value_flow.sample_state(explicit_target_return, state_shape=(3, 64, 64))
     assert generated_images.shape == (2, 3, 64, 64), "co-flow generator failed to yield the targeted RGB visual synthesis shapes"
+
+
+def test_recurrent_state_nano_flow_velocity_mode():
+    from rectified_flow_pytorch.recurrent_state_nano_flow import RecurrentStateNanoFlow
+    model = nn.Conv2d(3, 3, 1)
+    flow = RecurrentStateNanoFlow(
+        model,
+        times_cond_kwarg = None,
+        data_shape = (3, 8, 8),
+        read_layer = model,
+        write_layer = model,
+        predict_clean = False,
+        num_train_steps = 2,
+        rollout_mode = 'euler',
+    )
+    data = torch.randn(4, 3, 8, 8)
+    loss = flow(data)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert flow.sample(batch_size = 4, steps = 4).shape == data.shape
+

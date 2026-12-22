@@ -16,6 +16,13 @@ def append_dims(t, dims):
     ones = ((1,) * dims)
     return t.reshape(*shape, *ones)
 
+def jit_logit_normal_schedule(shape, device = None, mean = -0.8, std = 0.8):
+    # JiT shifted logit-normal timestep schedule (https://arxiv.org/abs/2511.13720)
+    return (torch.randn(shape, device = device) * std + mean).sigmoid()
+
+def clean_to_flow(pred_clean, noised, times, eps = 5e-2):
+    return (pred_clean - noised) / (1. - times).clamp_min(eps)
+
 class NanoFlow(Module):
     def __init__(
         self,
@@ -26,6 +33,9 @@ class NanoFlow(Module):
         unnormalize_data_fn = identity,
         normalizer: Module | None = None,
         predict_clean = False,
+        clean_loss_in_flow_space = True,
+        schedule_fn = None,
+        eps = 5e-2,
         max_timesteps = 100,
         loss_fn = F.mse_loss
     ):
@@ -49,9 +59,15 @@ class NanoFlow(Module):
         self.unnormalize_data_fn = default(unnormalize_data_fn, identity)
 
         self.predict_clean = predict_clean # predicting x0
+        self.clean_loss_in_flow_space = clean_loss_in_flow_space
+        self.schedule_fn = default(schedule_fn, jit_logit_normal_schedule if predict_clean else torch.rand)
+        self.eps = eps
         self.max_timesteps = max_timesteps
 
         self.loss_fn = loss_fn
+
+    def sample_times(self, batch, device = None):
+        return self.schedule_fn((batch,), device = device)
 
     def predict_flow(self, state, time, /, eps = 1e-5, **kwargs):
         model_output = self.model(state, **kwargs)
@@ -60,7 +76,7 @@ class NanoFlow(Module):
             return model_output
 
         padded_time = append_dims(time, state.ndim - 1)
-        return (model_output - state) / (1. - padded_time).clamp(min = eps)
+        return clean_to_flow(model_output, state, padded_time, eps)
 
     @torch.no_grad()
     def sample(
@@ -101,7 +117,7 @@ class NanoFlow(Module):
         state = normalize_fn(init) if reverse else init
 
         for time in times:
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             time_kwarg = {self.times_cond_kwarg: time} if exists(self.times_cond_kwarg) else dict()
 
             if not reverse:
@@ -133,8 +149,7 @@ class NanoFlow(Module):
 
         # flow logic
 
-        times = default(times, torch.rand(batch, device = device))
-        times = times * (1. - self.max_timesteps ** -1)
+        times = default(times, self.sample_times(batch, device = device))
 
         noise = default(noise, torch.randn_like(data))
         flow = data - noise # flow is the velocity from noise to data, also what the model is trained to predict
@@ -145,12 +160,17 @@ class NanoFlow(Module):
         time_kwarg = {self.times_cond_kwarg: times} if exists(self.times_cond_kwarg) else dict() # maybe time conditioning, could work without it (https://arxiv.org/abs/2502.13129v1)
         model_output = self.model(noised_data, **time_kwarg, **kwargs)
 
-        if self.predict_clean:
-            pred_flow = (model_output - noised_data) / (1. - padded_times)
-        else:
-            pred_flow = model_output
+        use_clean_loss = self.predict_clean and not self.clean_loss_in_flow_space
 
-        loss = self.loss_fn(flow, pred_flow, reduction = loss_reduction)
+        pred_flow = (
+            clean_to_flow(model_output, noised_data, padded_times, self.eps)
+            if self.predict_clean and (not use_clean_loss or return_pred_flow) else
+            model_output
+        )
+
+        target, pred = (data, model_output) if use_clean_loss else (flow, pred_flow)
+
+        loss = self.loss_fn(target, pred, reduction = loss_reduction)
 
         return (loss, pred_flow) if return_pred_flow else loss
 

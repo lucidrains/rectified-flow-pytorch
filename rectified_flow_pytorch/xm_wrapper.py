@@ -56,7 +56,8 @@ class XMWrapper(Module):
         candidates = 1,
         max_batch_size = None,
         antithetic_noise = True,
-        noise_kwarg = 'noise'
+        noise_kwarg = 'noise',
+        sample_times_fn = torch.rand
     ):
         super().__init__()
         self.flow_model = flow_model
@@ -66,6 +67,7 @@ class XMWrapper(Module):
         self.max_batch_size = max_batch_size
         self.antithetic_noise = antithetic_noise
         self.noise_kwarg = noise_kwarg
+        self.sample_times_fn = sample_times_fn
 
         self.forward_params = signature(flow_model.forward).parameters
         self.has_loss_reduction = 'loss_reduction' in self.forward_params
@@ -137,7 +139,7 @@ class XMWrapper(Module):
         batch, first_tensor = batch_and_first_tensor(args, kwargs)
 
         if 'times' in self.forward_params and not exists(kwargs.get('times')):
-            kwargs['times'] = torch.rand(batch, device = first_tensor.device)
+            kwargs['times'] = self.sample_times_fn((batch,), device = first_tensor.device)
 
         # repeat inputs K candidates times
 

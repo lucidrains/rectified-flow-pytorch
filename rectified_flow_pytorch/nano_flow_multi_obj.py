@@ -4,6 +4,8 @@ import torch
 from torch.nn import Module
 import torch.nn.functional as F
 
+from rectified_flow_pytorch.nano_flow import clean_to_flow
+
 def exists(v):
     return v is not None
 
@@ -30,7 +32,8 @@ class NanoFlow(Module):
         loss_clean_weight = 1.,
         loss_noise_weight = 1.,
         loss_flow_weight = 1.,
-        eps = 5e-4
+        clean_loss_in_flow_space = False,
+        eps = 5e-2
     ):
         super().__init__()
         self.model = model
@@ -46,6 +49,7 @@ class NanoFlow(Module):
 
         self.loss_fn = loss_fn
 
+        self.clean_loss_in_flow_space = clean_loss_in_flow_space
         self.eps = eps
 
     @torch.no_grad()
@@ -91,7 +95,7 @@ class NanoFlow(Module):
 
         for time, use_pred_type in zip(times, expanded_step_config):
 
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             time_kwarg = {self.times_cond_kwarg: time} if exists(self.times_cond_kwarg) else dict()
 
             model_output = self.model(denoised, **time_kwarg, **kwargs)
@@ -141,10 +145,12 @@ class NanoFlow(Module):
 
         pred_flow, pred_clean, pred_noise = model_output.unbind(dim = 1)
 
-        pred_clean_flow = (pred_clean - noised_data) / (1. - padded_times).clamp_min(self.eps)
-
         loss_flow = self.loss_fn(pred_flow, flow, reduction = loss_reduction)
-        loss_clean = self.loss_fn(pred_clean_flow, flow, reduction = loss_reduction)
+        loss_clean = (
+            self.loss_fn(clean_to_flow(pred_clean, noised_data, padded_times, self.eps), flow, reduction = loss_reduction)
+            if self.clean_loss_in_flow_space else
+            self.loss_fn(pred_clean, data, reduction = loss_reduction)
+        )
         loss_noise = self.loss_fn(pred_noise, noise, reduction = loss_reduction)
 
         losses = (loss_flow, loss_clean, loss_noise)

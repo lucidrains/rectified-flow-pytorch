@@ -13,6 +13,8 @@ from einops.layers.torch import Rearrange
 from torch_einops_utils import pad_right_ndim_to
 from torch_einops_utils.shape import shape, size
 
+from rectified_flow_pytorch.nano_flow import jit_logit_normal_schedule
+
 # helpers
 
 def exists(v):
@@ -203,6 +205,7 @@ class RecurrentStateNanoFlow(Module):
         # flow config
         data_shape = None,
         predict_clean: bool = True,
+        schedule_fn: Callable | None = None,
         loss_fn: Callable = F.mse_loss,
         normalize_data_fn: Callable = identity,
         unnormalize_data_fn: Callable = identity,
@@ -227,6 +230,7 @@ class RecurrentStateNanoFlow(Module):
         self.normalize_data_fn = normalize_data_fn
         self.unnormalize_data_fn = unnormalize_data_fn
         self.predict_clean = predict_clean
+        self.schedule_fn = default(schedule_fn, jit_logit_normal_schedule if predict_clean else torch.rand)
         self.loss_fn = loss_fn
         self.times_cond_kwarg = times_cond_kwarg
 
@@ -338,7 +342,7 @@ class RecurrentStateNanoFlow(Module):
         step_dt = 1. / steps
 
         for time in times:
-            flow, next_state = self.predict_flow(x, time.expand(batch_size), state = state, eps = eps, **kwargs)
+            flow, next_state = self.predict_flow(x, time.expand(batch_size).clone(), state = state, eps = eps, **kwargs)
             x = x + step_dt * flow
 
             if use_state:
@@ -368,28 +372,30 @@ class RecurrentStateNanoFlow(Module):
         num_train_steps = default(num_train_steps, self.num_train_steps)
         noise = default(noise, torch.randn_like(data))
 
+        target = data if self.predict_clean else (data - noise)
+
         # single step - same-time dual pass, base pass then memory feedback pass
 
         if num_train_steps == 1:
-            times = default(times, torch.rand(b, device = device))
+            times = default(times, self.schedule_fn((b,), device = device))
             times = times if times.ndim == 1 else times[:, 0]
 
             xt = noise.lerp(data, pad_right_ndim_to(times, data.ndim))
 
             pred, state = self.forward_model(xt, times = times, state = None, **kwargs)
-            loss = self.loss_fn(pred, data)
+            loss = self.loss_fn(pred, target)
 
             if ablate:
                 return loss
 
             pred, _ = self.forward_model(xt, times = times, state = state, **kwargs)
 
-            return 0.5 * (loss + self.loss_fn(pred, data))
+            return 0.5 * (loss + self.loss_fn(pred, target))
 
         # multiple steps - state carried across ordered times t1 < t2 < ...
 
         if not exists(times):
-            times = torch.rand(b, num_train_steps, device = device).sort(dim = -1).values
+            times = self.schedule_fn((b, num_train_steps), device = device).sort(dim = -1).values
         elif times.ndim == 1:
             dt = (1. - times) / num_train_steps
             times = torch.stack([times + step * dt for step in range(num_train_steps)], dim = -1).clamp(0., 1.)
@@ -408,11 +414,11 @@ class RecurrentStateNanoFlow(Module):
                 xt = noise.lerp(data, pad_right_ndim_to(t, data.ndim))
             else:
                 t_prev = times[:, step - 1]
-                flow = self.flow_from_clean(pred, xt, t_prev)
+                flow = self.flow_from_clean(pred, xt, t_prev) if self.predict_clean else pred
                 xt = (xt + pad_right_ndim_to(t - t_prev, data.ndim) * flow).detach()
 
             pred, next_state = self.forward_model(xt, times = t, state = state, **kwargs)
-            total_loss = total_loss + self.loss_fn(pred, data)
+            total_loss = total_loss + self.loss_fn(pred, target)
 
             state = None if ablate else next_state
 

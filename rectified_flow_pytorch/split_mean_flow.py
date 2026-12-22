@@ -107,7 +107,7 @@ class SplitMeanFlow(Module):
         maybe_cond = (cond,) if self.accept_cond else ()
 
         for time in times:
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             pred_flow = self.model(denoised, time, time, *maybe_cond)
             denoised = denoised + delta * pred_flow
 

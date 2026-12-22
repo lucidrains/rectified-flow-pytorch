@@ -26,7 +26,7 @@ from x_unet import XAttnRes
 
 from scipy.optimize import linear_sum_assignment
 
-from rectified_flow_pytorch.nano_flow import NanoFlow
+from rectified_flow_pytorch.nano_flow import NanoFlow, jit_logit_normal_schedule
 from rectified_flow_pytorch.self_flow import SelfFlow
 from rectified_flow_pytorch.welford_normalizer import WelfordNormalizer
 
@@ -173,7 +173,9 @@ class RectifiedFlow(Module):
         clip_values: tuple[float, float] = (-1., 1.),
         clip_flow_during_sampling = None, # this seems to help a lot when training with predict epsilon, at least for me
         clip_flow_values: tuple[float, float] = (-3., 3),
-        eps = 5e-3
+        clean_loss_in_flow_space = True,
+        schedule_fn = None,
+        eps = None
     ):
         super().__init__()
 
@@ -196,8 +198,9 @@ class RectifiedFlow(Module):
         # objective - either flow or noise (proposed by Esser / Rombach et al in SD3)
 
         self.predict = predict
+        self.clean_loss_in_flow_space = clean_loss_in_flow_space
 
-        self.max_timesteps = max_timesteps # when predicting clean, just make sure time never more than 1. - (1. / max_timesteps)
+        self.max_timesteps = max_timesteps
 
         # automatically default to a working setting for predict epsilon
 
@@ -233,6 +236,8 @@ class RectifiedFlow(Module):
             raise ValueError(f'unknown noise schedule {noise_schedule}')
 
         self.noise_schedule = noise_schedule
+        default_schedule_fn = jit_logit_normal_schedule if (predict == 'clean' and noise_schedule is identity) else torch.rand
+        self.schedule_fn = default(schedule_fn, default_schedule_fn)
 
         # sampling
 
@@ -285,9 +290,12 @@ class RectifiedFlow(Module):
         self.data_normalize_fn = default(data_normalize_fn, identity)
         self.data_unnormalize_fn = default(data_unnormalize_fn, identity)
 
-        # epsilon for noise objective
+        # epsilon for noise / clean objectives (JiT uses 0.05 for clean prediction)
 
-        self.eps = eps
+        self.eps = default(eps, 5e-2 if predict == 'clean' else 5e-3)
+
+    def sample_times(self, batch, device = None):
+        return self.schedule_fn((batch,), device = default(device, self.device))
 
     def post_training_step_update(self):
         if self.use_consistency:
@@ -471,12 +479,7 @@ class RectifiedFlow(Module):
 
         # times, and times with dimension padding on right
 
-        times = default(times, torch.rand(batch, device = self.device))
-
-        # maybe cap times when predicting clean
-
-        if self.predict == 'clean':
-            times = times * (1. - self.max_timesteps ** -1)
+        times = default(times, self.sample_times(batch, device = self.device))
 
         padded_times = append_dims(times, data.ndim - 1)
 
@@ -537,8 +540,7 @@ class RectifiedFlow(Module):
             pred = output
             target = noise
         elif self.predict == 'clean':
-            pred = pred_flow
-            target = flow
+            pred, target = (pred_flow, flow) if self.clean_loss_in_flow_space else (output, data)
         else:
             raise ValueError(f'unknown objective {self.predict}')
 

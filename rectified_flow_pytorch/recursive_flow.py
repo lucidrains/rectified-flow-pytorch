@@ -10,6 +10,8 @@ import torch.nn.functional as F
 import einx
 from einops import rearrange, repeat
 
+from rectified_flow_pytorch.nano_flow import jit_logit_normal_schedule, clean_to_flow
+
 def exists(v):
     return v is not None
 
@@ -35,6 +37,9 @@ class RecursiveFlow(Module):
         normalize_data_fn = identity,
         unnormalize_data_fn = identity,
         predict_clean = False,
+        clean_loss_in_flow_space = True,
+        schedule_fn = None,
+        eps = 5e-2,
         max_timesteps = 100,
         loss_fn = F.mse_loss,
         consistency_loss_weight = 1.,
@@ -54,12 +59,18 @@ class RecursiveFlow(Module):
         self.unnormalize_data_fn = unnormalize_data_fn
 
         self.predict_clean = predict_clean # predicting x0
+        self.clean_loss_in_flow_space = clean_loss_in_flow_space
+        self.schedule_fn = default(schedule_fn, jit_logit_normal_schedule if predict_clean else torch.rand)
+        self.eps = eps
         self.max_timesteps = max_timesteps
 
         self.loss_fn = loss_fn
         self.consistency_loss_weight = consistency_loss_weight
 
         self.detach_scaled_first_pred_flow = detach_scaled_first_pred_flow
+
+    def sample_times(self, batch, device = None):
+        return self.schedule_fn((batch,), device = device)
 
     @torch.no_grad()
     def sample(
@@ -86,14 +97,14 @@ class RecursiveFlow(Module):
         alphas = torch.ones((batch_size,), device = device)
 
         for time in times:
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             time_and_alpha_kwargs = {self.times_cond_kwarg: time, self.alphas_cond_kwargs: alphas}
 
             model_output = self.model(denoised, **time_and_alpha_kwargs, **kwargs)
 
             if self.predict_clean:
                 padded_time = append_dims(time, denoised.ndim - 1)
-                pred_flow = (model_output - denoised) / (1. - padded_time)
+                pred_flow = clean_to_flow(model_output, denoised, padded_time, self.eps)
             else:
                 pred_flow = model_output
 
@@ -117,8 +128,8 @@ class RecursiveFlow(Module):
 
         # flow logic
 
-        times = default(times, torch.rand(batch, device = device))
-        times = times * (1. - self.max_timesteps ** -1)
+        times = default(times, self.sample_times(batch, device = device))
+        orig_times = times
 
         # noise and flow
 
@@ -127,6 +138,7 @@ class RecursiveFlow(Module):
 
         padded_times = append_dims(times, ndim - 1)
         noised_data = noise.lerp(data, padded_times) # noise the data with random amounts of noise (time) - lerp is read as noise -> data from 0. to 1.
+        orig_noised_data = noised_data
 
         # 'recursive' depth related
 
@@ -158,37 +170,59 @@ class RecursiveFlow(Module):
 
         model_output = self.model(noised_data, **cond_kwarg, **kwargs)
 
-        # convert depending on whether predicting x0
-
-        if self.predict_clean:
-            pred_flow = (model_output - noised_data) / (1. - padded_times)
-        else:
-            pred_flow = model_output
-
         loss_fn = partial(self.loss_fn, reduction = loss_reduction)
 
-        # early return if D = 1
+        # unweighted clean x-space loss when predicting clean (avoids 1 / (1 - t)^2 explosion)
 
-        if not has_recursive_depth:
-            return loss_fn(flow, pred_flow)
+        if self.predict_clean and not self.clean_loss_in_flow_space:
+            if not has_recursive_depth:
+                return loss_fn(data, model_output)
 
-        # trajectory and consistency losses
+            target_cleans = repeat(noise, 'b ... -> (d b) ...', d = D) + scaled_flows
+            trajectory_losses = loss_fn(target_cleans, model_output)
 
-        trajectory_losses = loss_fn(scaled_flows, pred_flow)
+            pred_cleans = rearrange(model_output, '(d b) ... -> d b ...', d = D)
+            first_pred = pred_cleans[0].detach() if self.detach_scaled_first_pred_flow else pred_cleans[0]
+
+            interp_w = einx.divide(
+                'd b, b -> d b',
+                einx.subtract('d b, b -> d b', alphas[1:], orig_times),
+                (1. - orig_times).clamp(min = self.eps)
+            ).clamp(0., 1.)
+
+            target_consist = einx.add(
+                'b ..., d b ... -> d b ...',
+                orig_noised_data,
+                einx.multiply('d b, b ... -> d b ...', interp_w, first_pred - orig_noised_data)
+            )
+
+            consistency_losses = loss_fn(target_consist, pred_cleans[1:])
+        else:
+            # convert depending on whether predicting x0
+
+            pred_flow = clean_to_flow(model_output, noised_data, padded_times, self.eps) if self.predict_clean else model_output
+
+            # early return if D = 1
+
+            if not has_recursive_depth:
+                return loss_fn(flow, pred_flow)
+
+            # trajectory and consistency losses
+
+            trajectory_losses = loss_fn(scaled_flows, pred_flow)
+
+            # consistency losses
+
+            pred_flows = rearrange(pred_flow, '(d b) ... -> d b ...', d = D)
+
+            scaled_first_pred_flows = einx.multiply('d b, b ... -> d b ...', alphas[1:], pred_flows[0])
+
+            if self.detach_scaled_first_pred_flow:
+                scaled_first_pred_flows = scaled_first_pred_flows.detach()
+
+            consistency_losses = loss_fn(scaled_first_pred_flows, pred_flows[1:])
 
         is_scalar = trajectory_losses.ndim == 0
-
-        # consistency losses
-
-        pred_flows = rearrange(pred_flow, '(d b) ... -> d b ...', d = D)
-
-        scaled_first_pred_flows = einx.multiply('d b, b ... -> d b ...', alphas[1:], pred_flows[0])
-
-        if self.detach_scaled_first_pred_flow:
-            scaled_first_pred_flows = scaled_first_pred_flows.detach()
-
-        consistency_losses = loss_fn(scaled_first_pred_flows, pred_flows[1:])
-
         loss_breakdown = (trajectory_losses, consistency_losses)
 
         if not is_scalar:

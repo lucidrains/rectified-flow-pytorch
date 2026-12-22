@@ -295,8 +295,8 @@ class SoFlow(Module):
 
         for idx in range(steps):
             t_curr, t_next = times[idx], times[idx + 1]
-            t_batch = t_curr.expand(batch_size)
-            s_batch = t_next.expand(batch_size)
+            t_batch = t_curr.expand(batch_size).clone()
+            s_batch = t_next.expand(batch_size).clone()
             velocity = self.predict_velocity(current, t_batch, s_batch, *maybe_cond)
             delta = append_dims(s_batch - t_batch, current.ndim - 1)
             current = current + delta * velocity

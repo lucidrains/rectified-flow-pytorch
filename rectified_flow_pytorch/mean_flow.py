@@ -142,7 +142,7 @@ class MeanFlow(Module):
         delta_time = zeros(batch_size, device = device)
 
         for time in times:
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             pred_flow = self.model(denoised, time, delta_time, *maybe_cond)
             denoised = denoised - delta * pred_flow
 

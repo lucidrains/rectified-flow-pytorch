@@ -211,9 +211,8 @@ class LsdFlow(Module):
         denoised = noise
 
         for time in times:
-            time = time.expand(batch_size)
+            time = time.expand(batch_size).clone()
             next_time = time + delta
-            next_time = next_time.expand(batch_size)
             denoised = self.flow_map(denoised, time, next_time, *maybe_cond)
 
         return self.unnormalize_data_fn(denoised)
