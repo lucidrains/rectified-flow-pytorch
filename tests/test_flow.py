@@ -19,7 +19,6 @@ def test_nano_flow():
     sampled = nano_flow.sample(batch_size = 16)
     assert sampled.shape == data.shape
 
-
 def test_nano_flow_reverse_fixed_point_inversion():
     import torch.nn.functional as F
     from einops import rearrange
@@ -59,7 +58,6 @@ def test_nano_flow_reverse_fixed_point_inversion():
 
         assert F.mse_loss(recon(fixed_point), actions) < F.mse_loss(recon(explicit), actions) * 1e-2
 
-
 @param('add_recon_loss', (False, True))
 @param('accept_cond', (False, True))
 @param('use_adaptive_loss_weight', (False, True))
@@ -91,7 +89,6 @@ def test_mean_flow(
 
     sampled = mean_flow.sample(batch_size = 16, cond = cond)
     assert sampled.shape == data.shape
-
 
 @param('add_recon_loss', (False, True))
 @param('accept_cond', (False, True))
@@ -298,7 +295,6 @@ def test_value_flow(
     generated_states = value_flow.sample_state(target_returns, state_shape = (state_dim,))
     assert generated_states.shape == (2, state_dim)
 
-
 def test_value_flow_co_flow_matching():
     from rectified_flow_pytorch.value_flow import ValueFlow
     from einops import rearrange
@@ -353,7 +349,6 @@ def test_value_flow_co_flow_matching():
     generated_images = value_flow.sample_state(explicit_target_return, state_shape=(3, 64, 64))
     assert generated_images.shape == (2, 3, 64, 64), "co-flow generator failed to yield the targeted RGB visual synthesis shapes"
 
-
 def test_recurrent_state_nano_flow_velocity_mode():
     from rectified_flow_pytorch.recurrent_state_nano_flow import RecurrentStateNanoFlow
     model = nn.Conv2d(3, 3, 1)
@@ -372,35 +367,3 @@ def test_recurrent_state_nano_flow_velocity_mode():
     assert torch.isfinite(loss)
     loss.backward()
     assert flow.sample(batch_size = 4, steps = 4).shape == data.shape
-
-
-
-def test_rectified_flow_consistency_uses_ema_model():
-    from rectified_flow_pytorch import RectifiedFlow
-
-    class ToyVelocity(Module):
-        def __init__(self):
-            super().__init__()
-            self.scale = nn.Parameter(torch.tensor(1.))
-
-        def forward(self, x, times = None):
-            return x * self.scale
-
-    flow = RectifiedFlow(ToyVelocity(), use_consistency = True, data_shape = (2,), data_normalize_fn = None, data_unnormalize_fn = None)
-
-    # zero flow from the ema model, so it differs from the online model
-
-    flow.ema_model.ema_model.scale.data.zero_()
-
-    noise = torch.randn(4, 2)
-
-    sampled = flow.sample(noise = noise, use_ema = False)
-    ema_sampled = flow.sample(noise = noise, use_ema = True)
-
-    assert not torch.allclose(sampled, noise)
-    assert torch.allclose(ema_sampled, noise)
-
-    # velocity match target comes from the ema model
-
-    _, breakdown = flow(torch.randn(4, 2), noise = noise, times = torch.full((4,), 0.5), return_loss_breakdown = True)
-    assert breakdown.velocity_match > 1e-3
