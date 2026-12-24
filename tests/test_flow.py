@@ -373,3 +373,34 @@ def test_recurrent_state_nano_flow_velocity_mode():
     loss.backward()
     assert flow.sample(batch_size = 4, steps = 4).shape == data.shape
 
+
+
+def test_rectified_flow_consistency_uses_ema_model():
+    from rectified_flow_pytorch import RectifiedFlow
+
+    class ToyVelocity(Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.tensor(1.))
+
+        def forward(self, x, times = None):
+            return x * self.scale
+
+    flow = RectifiedFlow(ToyVelocity(), use_consistency = True, data_shape = (2,), data_normalize_fn = None, data_unnormalize_fn = None)
+
+    # zero flow from the ema model, so it differs from the online model
+
+    flow.ema_model.ema_model.scale.data.zero_()
+
+    noise = torch.randn(4, 2)
+
+    sampled = flow.sample(noise = noise, use_ema = False)
+    ema_sampled = flow.sample(noise = noise, use_ema = True)
+
+    assert not torch.allclose(sampled, noise)
+    assert torch.allclose(ema_sampled, noise)
+
+    # velocity match target comes from the ema model
+
+    _, breakdown = flow(torch.randn(4, 2), noise = noise, times = torch.full((4,), 0.5), return_loss_breakdown = True)
+    assert breakdown.velocity_match > 1e-3
