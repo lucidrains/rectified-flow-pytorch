@@ -39,6 +39,8 @@ from rectified_flow_pytorch.xm_refinement_wrapper import XMRefinementWrapper, XM
 
 from rectified_flow_pytorch.patch_zscore import PatchZScore, PatchZScoreFlow
 
+from rectified_flow_pytorch.welford_normalizer import WelfordNormalizer
+
 from rectified_flow_pytorch.flow_optimizer import (
     FlowOptimizer,
     PopulationVelocityField,

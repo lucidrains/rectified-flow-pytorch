@@ -1,4 +1,5 @@
 from __future__ import annotations
+from functools import reduce
 
 import torch
 import torch.distributed as dist
@@ -13,12 +14,16 @@ def exists(v):
 def default(v, d):
     return v if exists(v) else d
 
+def promote_stats_dtype(*dtypes: torch.dtype) -> torch.dtype:
+    return reduce(torch.promote_types, (*dtypes, torch.float32))
+
 def welford_combine(count, mean, m2, other_count, other_mean, other_m2):
     new_count = count + other_count
     delta = other_mean - mean
+    weight = other_count / new_count
 
-    new_mean = mean + delta * (other_count / new_count)
-    new_m2 = m2 + other_m2 + delta.square() * (count * other_count / new_count)
+    new_mean = mean + delta * weight
+    new_m2 = m2 + other_m2 + delta.square() * (count * weight)
 
     return new_count, new_mean, new_m2
 
@@ -41,6 +46,8 @@ class WelfordNormalizer(Module):
         dtype: torch.dtype = torch.float32
     ):
         super().__init__()
+        dtype = promote_stats_dtype(dtype)
+
         self.dim = dim
         self.eps = eps
         self.stats_dtype = dtype
@@ -106,17 +113,18 @@ class WelfordNormalizer(Module):
 
         # half precision stats are not worth the trouble
 
-        if data.dtype in (torch.float16, torch.bfloat16):
-            data = data.float()
+        stats_dtype = promote_stats_dtype(self.stats_dtype, data.dtype)
+        data = data.to(stats_dtype)
 
         if self.mean.shape != self._stats_shape(data.shape):
             self._init_stats(data.shape)
 
-        reduce_dims = tuple(i for i in range(data.ndim) if i != self._resolve_dim(data.ndim))
+        dim = self._resolve_dim(data.ndim)
+        reduce_dims = tuple(i for i in range(data.ndim) if i != dim)
 
         batch_mean = data.mean(dim = reduce_dims, keepdim = True)
         batch_m2 = (data - batch_mean).square().sum(dim = reduce_dims, keepdim = True)
-        batch_count = data.new_tensor(data.numel() / batch_mean.numel())
+        batch_count = data.new_tensor(data.numel() // batch_mean.numel())
 
         # combine local batch moments across ranks
 
@@ -135,22 +143,22 @@ class WelfordNormalizer(Module):
             total_m2 = torch.zeros_like(batch_m2)
 
             for stats in gathered:
-                other_count = stats[0].to(data.device)
-                other_mean = stats[1:1 + num_stats].reshape_as(batch_mean).to(data.device)
-                other_m2 = stats[1 + num_stats:].reshape_as(batch_m2).to(data.device)
+                other_count, other_mean, other_m2 = stats.to(data.device).split((1, num_stats, num_stats))
 
                 total_count, total_mean, total_m2 = welford_combine(
                     total_count, total_mean, total_m2,
-                    other_count, other_mean, other_m2
+                    other_count.squeeze(0),
+                    other_mean.reshape_as(batch_mean),
+                    other_m2.reshape_as(batch_m2)
                 )
 
             batch_count, batch_mean, batch_m2 = total_count, total_mean, total_m2
 
         # merge into running stats
 
-        count = self.count.to(data.device, data.dtype)
-        mean = self.mean.to(data.device, data.dtype)
-        m2 = self.m2.to(data.device, data.dtype)
+        count = self.count.to(data.device, stats_dtype)
+        mean = self.mean.to(data.device, stats_dtype)
+        m2 = self.m2.to(data.device, stats_dtype)
 
         count, mean, m2 = welford_combine(count, mean, m2, batch_count, batch_mean, batch_m2)
 
@@ -162,13 +170,13 @@ class WelfordNormalizer(Module):
     # normalization
 
     def _stats(self, device, dtype):
-        # Both the running moments and the centered data can exceed the range of float16.
-        if dtype in (torch.float16, torch.bfloat16):
-            dtype = torch.promote_types(self.mean.dtype, torch.float32)
+        # keep running moments and affine transform in at least fp32 to avoid fp16 overflow
 
-        mean = self.mean.to(device = device, dtype = dtype)
-        m2 = self.m2.to(device = device, dtype = dtype)
-        count = self.count.to(device = device, dtype = dtype)
+        stats_dtype = promote_stats_dtype(self.mean.dtype, dtype)
+
+        mean = self.mean.to(device = device, dtype = stats_dtype)
+        m2 = self.m2.to(device = device, dtype = stats_dtype)
+        count = self.count.to(device = device, dtype = stats_dtype)
 
         var = m2 / count.clamp_min(1.)
         std = (var + self.eps).sqrt()
@@ -180,21 +188,16 @@ class WelfordNormalizer(Module):
         return mean, std
 
     def normalize(self, data: Tensor):
-        mean, std = self._stats(data.device, data.dtype)
+        orig_dtype = data.dtype
+        mean, std = self._stats(data.device, orig_dtype)
 
-        # A change in dtype creates a fresh working tensor.
-        if data.dtype != mean.dtype:
-            return data.to(mean).sub_(mean).div_(std).to(data)
-
-        return (data - mean) / std
+        return ((data.to(mean.dtype) - mean) / std).to(orig_dtype)
 
     def denormalize(self, data: Tensor):
-        mean, std = self._stats(data.device, data.dtype)
+        orig_dtype = data.dtype
+        mean, std = self._stats(data.device, orig_dtype)
 
-        if data.dtype != mean.dtype:
-            return data.to(mean).mul_(std).add_(mean).to(data)
-
-        return data * std + mean
+        return (data.to(mean.dtype) * std + mean).to(orig_dtype)
 
     def forward(self, data: Tensor, update: bool | None = None):
         if default(update, self.training):
