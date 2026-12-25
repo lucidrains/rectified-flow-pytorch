@@ -25,11 +25,26 @@ LossBreakdown = namedtuple('LossBreakdown', ['total', 'flow_loss', 'repr_loss'])
 def exists(v):
     return v is not None
 
-def default(v, d):
-    return v if exists(v) else d
+def default(*args):
+    for arg in args:
+        if exists(arg):
+            return arg
+    return None
 
 def identity(t):
     return t
+
+def cast_tuple(t, length = 1):
+    return t if isinstance(t, tuple) else ((t,) * length)
+
+def cast_loop_range(loops: int | tuple[int, int]) -> tuple[int, int]:
+    lo, hi = cast_tuple(loops, 2)
+    assert isinstance(lo, int) and isinstance(hi, int) and 1 <= lo <= hi, 'loops must be integers satisfying 1 <= lo <= hi'
+    return (lo, hi)
+
+def sample_loops(loops: int | tuple[int, int]) -> int:
+    lo, hi = cast_loop_range(loops)
+    return lo if lo == hi else torch.randint(lo, hi + 1, ()).item()
 
 # logit normal for sampling timesteps
 
@@ -68,6 +83,8 @@ class SelfFlow(Module):
         num_patches: int | None = None,
         student_align_layer: float = 0.3,
         teacher_align_layer: float = 0.7,
+        student_loops: int | tuple[int, int] = 1,
+        teacher_loops: int | tuple[int, int] | None = None,
         schedule_fn = None,
         eps = None,
         ema_kwargs: dict = dict()
@@ -113,6 +130,21 @@ class SelfFlow(Module):
 
         self.student_align_layer = clamp(round(student_align_layer * depth) - 1, 0, depth - 2)
         self.teacher_align_layer = clamp(round(teacher_align_layer * depth) - 1, self.student_align_layer + 1, depth - 1)
+        self.core_depth = self.teacher_align_layer - self.student_align_layer
+
+        # prelude (0..0.3) -> core (0.3..0.7, looped) -> coda (0.7..1.0)
+
+        len_block = getattr(model.transformer, 'len_default_block', 2)
+        s_end = (self.student_align_layer + 1) * len_block
+        t_end = (self.teacher_align_layer + 1) * len_block
+
+        self.prelude_layers = tuple(range(0, s_end))
+        self.core_layers = tuple(range(s_end, t_end))
+        self.coda_layers = tuple(range(t_end, depth * len_block))
+
+        self.student_loops = cast_loop_range(student_loops)
+        self.teacher_loops = cast_loop_range(teacher_loops) if exists(teacher_loops) else None
+        self.is_loop_distill = exists(self.teacher_loops) and self.teacher_loops[1] > self.student_loops[0]
 
         # prediction head for representation alignment
 
@@ -135,6 +167,19 @@ class SelfFlow(Module):
     def post_training_step_update(self):
         self.teacher_model.update()
 
+    def get_layers_execute_order(
+        self,
+        loops: int = 1,
+        include_coda: bool = True
+    ) -> tuple[int, ...] | None:
+        assert isinstance(loops, int) and loops >= 1, 'loops must be an integer >= 1'
+
+        if loops == 1 and include_coda:
+            return None
+
+        coda = self.coda_layers if include_coda else ()
+        return self.prelude_layers + self.core_layers * loops + coda
+
     @torch.no_grad()
     @temp_eval
     def sample(
@@ -146,12 +191,19 @@ class SelfFlow(Module):
         model = None,
         known_data = None,
         known_mask = None,
+        loops: int | None = None,
         **kwargs
     ):
         model = default(model, 'teacher')
         assert model in ('student', 'teacher')
 
         selected_model = self.teacher_model if model == 'teacher' else self.model
+
+        has_custom_exec = bool(kwargs.keys() & {'layers_execute_order', 'repeat_blocks'})
+        assert not (exists(loops) and has_custom_exec), 'cannot pass both `loops` and custom layer execution order'
+
+        eval_loops = default(loops, self.student_loops[0])
+        exec_kwarg = dict() if has_custom_exec else dict(layers_execute_order = self.get_layers_execute_order(eval_loops))
 
         assert 1 <= steps <= self.max_timesteps
         assert exists(known_data) == exists(known_mask), 'both `known_data` and `known_mask` must be provided together'
@@ -185,7 +237,7 @@ class SelfFlow(Module):
             t_model = torch.where(patch_mask, 1., t) if inpaint else repeat(t, '-> b', b = batch_size)
             time_kwarg = {self.times_cond_kwarg: t_model} if exists(self.times_cond_kwarg) else dict()
 
-            model_output = selected_model(x, **time_kwarg, **kwargs)
+            model_output = selected_model(x, **time_kwarg, **exec_kwarg, **kwargs)
             pred = model_output[0] if isinstance(model_output, tuple) else model_output
 
             if self.predict_clean:
@@ -205,6 +257,8 @@ class SelfFlow(Module):
         data,
         noise = None,
         return_loss_breakdown = False,
+        student_loops: int | tuple[int, int] | None = None,
+        teacher_loops: int | tuple[int, int] | None = None,
         **kwargs
     ):
 
@@ -259,10 +313,17 @@ class SelfFlow(Module):
 
         time_kwarg = {self.times_cond_kwarg: times_student_model} if exists(self.times_cond_kwarg) else dict()
 
+        has_custom_exec = bool(kwargs.keys() & {'layers_execute_order', 'repeat_blocks'})
+        assert not ((exists(student_loops) or exists(teacher_loops)) and has_custom_exec), 'cannot pass loop counts alongside custom layer execution order'
+
+        student_loops = sample_loops(default(student_loops, self.student_loops))
+        student_exec_kwarg = dict() if has_custom_exec else dict(layers_execute_order = self.get_layers_execute_order(student_loops))
+
         pred, student_hiddens = self.model(
             student_input,
             return_hiddens = True,
             **time_kwarg,
+            **student_exec_kwarg,
             **kwargs
         )
 
@@ -277,6 +338,9 @@ class SelfFlow(Module):
         repr_loss = self.zero
 
         if self.has_repr_loss:
+            teacher_loops = sample_loops(default(teacher_loops, self.teacher_loops, student_loops))
+            teacher_exec_kwarg = dict() if has_custom_exec else dict(layers_execute_order = self.get_layers_execute_order(teacher_loops, include_coda = False))
+
             with torch.no_grad(), temp_eval(self.teacher_model.ema_model):
 
                 time_kwarg_teacher = {self.times_cond_kwarg: times_clean_teacher} if exists(self.times_cond_kwarg) else dict()
@@ -289,13 +353,19 @@ class SelfFlow(Module):
                     teacher_input,
                     return_hiddens = True,
                     **time_kwarg_teacher,
+                    **teacher_exec_kwarg,
                     **kwargs
                 )
 
-            student_repr = student_hiddens[self.student_align_layer]
+            # align post-core (0.7) when distilling extra loops so gradients flow through the looped core
+
+            align_post_core = not has_custom_exec and (self.is_loop_distill or teacher_loops > student_loops)
+            student_idx = self.student_align_layer + (student_loops * self.core_depth if align_post_core else 0)
+
+            student_repr = student_hiddens[student_idx]
             student_pred_teacher = self.projector(student_repr)
 
-            teacher_repr = teacher_hiddens[self.teacher_align_layer]
+            teacher_repr = teacher_hiddens[self.teacher_align_layer] if has_custom_exec else teacher_hiddens[-1]
 
             # repr align loss
 

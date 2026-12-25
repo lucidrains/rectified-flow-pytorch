@@ -77,7 +77,8 @@ class FiT(Module):
         dim_head = 64,
         ff_mult = 4,
         conv_pos_emb_depth = 2,
-        use_axial_rotary_emb: bool | None = None
+        use_axial_rotary_emb: bool | None = None,
+        transformer_kwargs: dict = dict()
     ):
         super().__init__()
         self.dim = dim
@@ -117,7 +118,8 @@ class FiT(Module):
             attn_dim_head = dim_head,
             ff_mult = ff_mult,
             use_adaptive_rmsnorm = True,
-            dim_condition = time_dim
+            dim_condition = time_dim,
+            **transformer_kwargs
         )
 
         self.to_pixels = nn.Sequential(
@@ -129,7 +131,8 @@ class FiT(Module):
         self,
         x,
         times = None,
-        return_hiddens = False
+        return_hiddens = False,
+        **transformer_kwargs
     ):
         patch_size = self.patch_size
         batch, c, height, width = x.shape
@@ -177,7 +180,8 @@ class FiT(Module):
             tokens,
             condition = cond_emb,
             rotary_pos_emb = rotary_pos_emb,
-            return_hiddens = return_hiddens
+            return_hiddens = return_hiddens,
+            **transformer_kwargs
         )
 
         if return_hiddens:
