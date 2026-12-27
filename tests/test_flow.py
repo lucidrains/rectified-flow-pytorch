@@ -367,3 +367,14 @@ def test_recurrent_state_nano_flow_velocity_mode():
     assert torch.isfinite(loss)
     loss.backward()
     assert flow.sample(batch_size = 4, steps = 4).shape == data.shape
+
+def test_lpips_loss_deterministic():
+    from rectified_flow_pytorch.rectified_flow import LPIPSLoss
+
+    lpips = LPIPSLoss(vgg_weights = None)
+
+    images = torch.randn(2, 3, 32, 32)
+    other_images = torch.randn(2, 3, 32, 32)
+
+    assert lpips(images, images).item() == 0.
+    assert torch.equal(lpips(images, other_images), lpips(images, other_images))

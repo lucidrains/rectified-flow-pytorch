@@ -75,6 +75,10 @@ class LPIPSLoss(Module):
             vgg = torchvision.models.vgg16(weights = vgg_weights)
             vgg.classifier = nn.Sequential(*vgg.classifier[:-2])
 
+        # vgg is hidden from this module, so its dropout has to be turned off here
+
+        vgg.eval()
+
         self.vgg = [vgg]
 
     def forward(self, pred_data, data, reduction = 'mean'):
