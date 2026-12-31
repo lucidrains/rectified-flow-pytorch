@@ -18,13 +18,7 @@
 # ]
 # ///
 
-"""
-Hybrid Behavior Cloning + Gaussian Action Readout (GAR) PPO / Probabilistic Flow FPO
-
-References:
-  - Gaussian Distillation of Flow Policies (GAR) - Saied, Sheebaelhamd, Vernade, Fleuret (https://arxiv.org/abs/2610.40271)
-  - FPO / Flow-DPPO / ReFPO + Probabilistic Flow PPO
-"""
+# Saied et al. - https://arxiv.org/abs/2610.40271
 
 from __future__ import annotations
 
@@ -44,7 +38,7 @@ from ema_pytorch import EMA
 from hl_gauss_pytorch import HLGaussLoss
 from hyper_connections import HyperConnections
 from mean_conc_beta import Beta
-from rectified_flow_pytorch import GaussianReadoutWrapper, sample_antithetic_noise
+from rectified_flow_pytorch import DistReadoutWrapper, beta_init_prior_std, sample_antithetic_noise
 from torch import cat, nn
 from torch.distributions import Beta as TorchBeta, kl_divergence
 from torch.nn import Module, ModuleList
@@ -60,6 +54,8 @@ DEFAULT_AWR_FLOW_WEIGHT = 0.1
 DEFAULT_REFLOW_WEIGHT = 0.04
 DEFAULT_ANALYTICAL_MIN_STD = 0.08
 DEFAULT_LEARNED_MIN_STD = 1e-2
+DEFAULT_ANALYTICAL_MAX_CONC = 100.
+DEFAULT_LEARNED_MAX_CONC = 200.
 DEFAULT_BC_CRITIC_WARMUP_UPDATES = 2
 
 # helpers
@@ -146,7 +142,7 @@ class FlowActor(Module):
         *,
         flow_type: Literal['clean', 'velocity', 'beta'] = 'clean',
         bounds = (-1., 1.),
-        init_std = 0.6,
+        init_std: float | torch.Tensor = 0.6,
         init_conc = 2.,
         unimodal = True,
         dim_time = 16,
@@ -158,8 +154,11 @@ class FlowActor(Module):
         assert flow_type in ('clean', 'velocity', 'beta')
         self.flow_type = flow_type
         self.num_actions = num_actions
-        self.init_std_sq = float(init_std) ** 2
         dim_hidden = hidden_dim * hidden_mult
+
+        low, high = (torch.as_tensor(b, dtype = torch.float32) for b in bounds)
+        self.register_buffer('prior_center', 0.5 * (low + high), persistent = False)
+        self.register_buffer('init_std_sq', torch.as_tensor(init_std, dtype = torch.float32).square(), persistent = False)
 
         self.to_time_emb = nn.Sequential(RandomFourierEmbed(dim_time), nn.Linear(dim_time + 1, dim_time), nn.SiLU())
         self.net = SimBa(state_dim + dim_time + num_actions, dim_hidden = dim_hidden, depth = mlp_depth)
@@ -169,7 +168,8 @@ class FlowActor(Module):
         nn.init.normal_(self.to_out.weight, std = init_weight_std)
         nn.init.zeros_(self.to_out.bias)
 
-        self.beta = Beta(bounds = bounds, init_conc = init_conc, unimodal = unimodal) if flow_type == 'beta' else None
+        beta_bounds = torch.stack((low, high), dim = -1) if low.ndim > 0 else bounds
+        self.beta = Beta(bounds = beta_bounds, init_conc = init_conc, unimodal = unimodal) if flow_type == 'beta' else None
 
     def forward(self, noised_actions, *, state, time):
         hidden = self.net(cat((noised_actions, state, self.to_time_emb(time)), dim = -1))
@@ -178,14 +178,15 @@ class FlowActor(Module):
         if self.flow_type == 'beta':
             return self.beta(rearrange(out, 'b (a d) -> b a d', d = 2))
 
-        # exact Bayes-optimal Gaussian prior skip for N(0, init_std^2 I):
-        # clean:    t * s2 / denom * x_t           (zero noise cancellation at t = 0)
-        # velocity: (t * s2 - (1 - t)) / denom * x_t  (analytic (1 - t) cancellation)
+        # exact Bayes-optimal prior skip for N(center, diag(init_std^2)):
+        # clean:    center + (t * s2 / denom) * (x_t - t * center)
+        # velocity: center + ((t * s2 - (1 - t)) / denom) * (x_t - t * center)
         t = rearrange(time, 'b -> b 1')
         s2 = self.init_std_sq
+        center = self.prior_center
         denom = (1. - t).square() + t.square() * s2
         prior_coeff = (t * s2) / denom if self.flow_type == 'clean' else (t * s2 - (1. - t)) / denom
-        return prior_coeff * noised_actions + out
+        return center + prior_coeff * (noised_actions - t * center) + out
 
 class ActorFlow(Module):
     def __init__(
@@ -303,7 +304,7 @@ def compute_ppo_surrogate(
 
 # agent
 
-class HybridGaussianFPO(Module):
+class HybridReadoutFPO(Module):
     def __init__(
         self,
         state_dim,
@@ -332,15 +333,22 @@ class HybridGaussianFPO(Module):
         bounds = (-1., 1.),
         actor_flow_timesteps = 4,
         flow_type: Literal['clean', 'velocity', 'beta'] = 'clean',
-        rollout_policy: Literal['gaussian', 'flow'] = 'gaussian',
-        analytical_variance = True,
-        lock_analytical_std = True,
-        var_probe_time = 0.75,
-        var_probe_delta: float | None = None,
-        var_hidden_dim = 64,
+        rollout_policy: Literal['readout', 'flow'] = 'readout',
+        readout_dist: Literal['gaussian', 'beta'] = 'beta',
+        analytical = True,
+        lock_analytical_scale: bool | None = None,
+        probe_time = 0.75,
+        probe_delta: float | None = None,
+        param_hidden_dim = 64,
+        # gaussian readout knobs
         init_std = 0.6,
         min_std: float | None = None,
         max_std = 1.5,
+        # mean-conc-beta readout knobs
+        init_conc: float | None = None,
+        min_conc = 0.,
+        max_conc: float | None = None,
+        beta_unimodal = True,
         oob_mean_weight = 0.05,
         awr_flow_weight: float | None = None,
         awr_temp = 1.,
@@ -348,55 +356,73 @@ class HybridGaussianFPO(Module):
         awr_max_weight = 10.,
         fpo_weight: float | None = None,
         reflow_weight: float | None = None,
-        gauss_distill_weight = 1.,
-        gaussian_entropy_coef = 0.001,
+        readout_distill_weight = 1.,
+        readout_entropy_coef = 0.001,
         flow_entropy_coef = 0.01,
         kl_threshold = 0.05,
         num_noise_monte_carlo = 8,
         xm_temperature: float | None = 0.5,
         bc_reg_weight = 0.,
         reward_range = (-300., 300.),
-        save_path = './gaussian_fpo.pt',
+        save_path = './readout_fpo.pt',
     ):
         super().__init__()
-        assert rollout_policy in ('gaussian', 'flow')
+        assert rollout_policy in ('readout', 'flow')
+        assert readout_dist in ('gaussian', 'beta')
         assert actor_flow_timesteps >= 2
         assert not (flow_type != 'beta' and rollout_policy == 'flow'), 'rollout_policy="flow" requires flow_type="beta"'
 
         self.flow_type = flow_type
         self.rollout_policy = rollout_policy
-        self.lock_analytical_std = lock_analytical_std and analytical_variance
-        self.awr_flow_weight = default(awr_flow_weight, DEFAULT_AWR_FLOW_WEIGHT if rollout_policy == 'gaussian' else 0.)
-        self.fpo_weight = default(fpo_weight, 0. if rollout_policy == 'gaussian' else 1.)
-        self.reflow_weight = default(reflow_weight, 0. if rollout_policy == 'gaussian' else DEFAULT_REFLOW_WEIGHT)
+        self.readout_dist = readout_dist
+        # end-to-end implicit-diff through analytical Beta concentration lets PPO + entropy actively regulate exploration instead of letting AWR collapse concentration (Neon et al.)
+        resolved_lock = default(lock_analytical_scale, readout_dist != 'beta')
+        self.lock_analytical_scale = resolved_lock and analytical
+        init_conc = default(init_conc, 2.5 if analytical else 4.)
+        self.awr_flow_weight = default(awr_flow_weight, DEFAULT_AWR_FLOW_WEIGHT if rollout_policy == 'readout' else 0.)
+        self.fpo_weight = default(fpo_weight, 0. if rollout_policy == 'readout' else 1.)
+        self.reflow_weight = default(reflow_weight, 0. if rollout_policy == 'readout' else DEFAULT_REFLOW_WEIGHT)
 
         low, high = bounds
         self.register_buffer('action_low', torch.as_tensor(low, dtype = torch.float32), persistent = False)
         self.register_buffer('action_high', torch.as_tensor(high, dtype = torch.float32), persistent = False)
 
-        actor_net = FlowActor(state_dim, actor_hidden_dim, num_actions, flow_type = flow_type, bounds = bounds, init_std = init_std)
-        flow_actor = ActorFlow(actor_net, max_time = 1. - 1. / actor_flow_timesteps, bounds = bounds)
+        # match the flow's Bayes-optimal prior skip to the target initial readout distribution
+        prior_init_std = (
+            beta_init_prior_std(init_conc, bounds = bounds, probe_time = probe_time, probe_delta = probe_delta, unimodal = beta_unimodal)
+            if readout_dist == 'beta' else
+            init_std
+        )
 
-        resolved_min_std = default(min_std, DEFAULT_ANALYTICAL_MIN_STD if analytical_variance else DEFAULT_LEARNED_MIN_STD)
-        self.actor = GaussianReadoutWrapper(
+        actor_net = FlowActor(state_dim, actor_hidden_dim, num_actions, flow_type = flow_type, bounds = bounds, init_std = prior_init_std)
+        flow_actor = ActorFlow(actor_net, max_time = max(1. - 1. / actor_flow_timesteps, probe_time), bounds = bounds)
+
+        resolved_min_std = default(min_std, DEFAULT_ANALYTICAL_MIN_STD if analytical else DEFAULT_LEARNED_MIN_STD)
+        resolved_max_conc = default(max_conc, DEFAULT_ANALYTICAL_MAX_CONC if analytical else DEFAULT_LEARNED_MAX_CONC)
+        self.actor = DistReadoutWrapper(
             flow_actor,
+            dist_type = readout_dist,
             data_shape = (num_actions,),
             share_flow_mean = True,
-            analytical_variance = analytical_variance,
-            var_probe_time = var_probe_time,
-            var_probe_delta = var_probe_delta,
+            analytical = analytical,
+            probe_time = probe_time,
+            probe_delta = probe_delta,
             bounds = bounds,
-            var_hidden_dim = var_hidden_dim,
+            param_hidden_dim = param_hidden_dim,
             init_std = init_std,
             min_std = resolved_min_std,
             max_std = max_std,
+            init_conc = init_conc,
+            min_conc = min_conc,
+            max_conc = resolved_max_conc,
+            beta_unimodal = beta_unimodal,
         )
 
         self.critic = Critic(state_dim, num_actions, critic_hidden_dim, dim_pred = critic_pred_num_bins, mlp_depth = critic_mlp_depth)
         self.critic_hl_gauss = HLGaussLoss(min_value = reward_range[0], max_value = reward_range[1], num_bins = critic_pred_num_bins, clamp_to_range = True)
 
         ema_kwargs = dict(beta = ema_decay, include_online_model = False, update_model_with_ema_every = ema_update_every)
-        self.ema_actor = EMA(self.actor, forward_method_names = ('sample', 'sample_gaussian', 'gaussian_dist'), **ema_kwargs)
+        self.ema_actor = EMA(self.actor, forward_method_names = ('sample', 'sample_dist', 'dist'), **ema_kwargs)
         self.ema_critic = EMA(self.critic, **ema_kwargs)
         self.ema_actor.eval()
         self.ema_critic.eval()
@@ -423,8 +449,8 @@ class HybridGaussianFPO(Module):
         self.awr_temp = awr_temp
         self.awr_adv_clip = awr_adv_clip
         self.awr_max_weight = awr_max_weight
-        self.gauss_distill_weight = gauss_distill_weight
-        self.gaussian_entropy_coef = gaussian_entropy_coef
+        self.readout_distill_weight = readout_distill_weight
+        self.readout_entropy_coef = readout_entropy_coef
         self.flow_entropy_coef = flow_entropy_coef
         self.kl_threshold = kl_threshold
         self.num_noise_monte_carlo = num_noise_monte_carlo
@@ -454,12 +480,12 @@ class HybridGaussianFPO(Module):
         self.ema_critic.load_state_dict(data['ema_critic']) if 'ema_critic' in data else self.ema_critic.copy_params_from_model_to_ema()
 
     @torch.no_grad()
-    def act(self, states, *, use_gaussian: bool | None = None, deterministic: bool = False):
+    def act(self, states, *, use_readout: bool | None = None, deterministic: bool = False):
         states, unpack_batch = pack_with_inverse(states, '* d')
-        use_gaussian = default(use_gaussian, self.rollout_policy == 'gaussian')
+        use_readout = default(use_readout, self.rollout_policy == 'readout')
 
-        if use_gaussian:
-            raw = self.ema_actor.sample_gaussian(state = states, deterministic = deterministic)
+        if use_readout:
+            raw = self.ema_actor.sample_dist(state = states, deterministic = deterministic)
         else:
             raw = self.ema_actor.sample(steps = self.actor_flow_timesteps, batch_size = states.shape[0], state = states, deterministic = deterministic)
 
@@ -467,8 +493,8 @@ class HybridGaussianFPO(Module):
 
     def _clip_actor_grads(self):
         torch.nn.utils.clip_grad_norm_(self.actor.flow_model.parameters(), self.max_grad_norm)
-        if exists(self.actor.gaussian_head):
-            torch.nn.utils.clip_grad_norm_(self.actor.gaussian_head.parameters(), self.max_grad_norm)
+        if exists(self.actor.readout_head):
+            torch.nn.utils.clip_grad_norm_(self.actor.readout_head.parameters(), self.max_grad_norm)
 
     def learn_bc(self, bc_dataset: TensorDataset, *, steps = 500, batch_size = 128, log_every = 100):
         dl = cycle_dl(DataLoader(bc_dataset, batch_size = min(batch_size, len(bc_dataset)), shuffle = True))
@@ -484,41 +510,43 @@ class HybridGaussianFPO(Module):
             self.opt_actor.zero_grad()
 
             if log_every > 0 and divisible_by(step, log_every):
-                print(f'[BC step {step}/{steps}] flow_loss: {bd.flow_loss.item():.3f} | gaussian_loss: {bd.gaussian_loss.item():.3f}')
+                print(f'[BC step {step}/{steps}] flow_loss: {bd.flow_loss.item():.3f} | readout_loss: {bd.readout_loss.item():.3f}')
 
         self.ema_actor.copy_params_from_model_to_ema()
         self.opt_actor.state.clear()
 
-    def _gaussian_rl_loss(self, states, actions, advs, old_g_lp, old_g_l, old_g_s):
+    def _readout_rl_loss(self, states, actions, advs, old_r_lp, old_r_l, old_r_s):
         if self.rollout_policy == 'flow':
-            if not exists(self.actor.gaussian_head) or self.gauss_distill_weight <= 0.:
+            if not exists(self.actor.readout_head) or self.readout_distill_weight <= 0.:
                 zero = states.new_zeros(())
                 return zero, zero, zero
-            g_dist = self.actor.gaussian_dist(state = states, detach_features = True)
-            return self.gauss_distill_weight * (-g_dist.log_prob(actions).mean()), states.new_zeros(()), g_dist.scale.mean()
+            r_dist = self.actor.dist(state = states, detach_features = True)
+            _, r_scale = self.actor.extract_params(r_dist)
+            return self.readout_distill_weight * (-r_dist.log_prob(actions).mean()), states.new_zeros(()), r_scale.mean()
 
-        g_dist = self.actor.gaussian_dist(state = states, detach_features = False, fixed_std = old_g_s if self.lock_analytical_std else None)
-        g_lp = reduce(g_dist.log_prob(actions), 'b a -> b', 'sum')
+        r_dist = self.actor.dist(state = states, detach_features = False, fixed_scale = old_r_s if self.lock_analytical_scale else None)
+        r_lp = reduce(r_dist.log_prob(actions), 'b a -> b', 'sum')
+        _, r_scale = self.actor.extract_params(r_dist)
 
         with torch.no_grad():
-            g_kl = reduce(kl_divergence(self.actor.build_dist(old_g_l, old_g_s), g_dist), 'b a -> b', 'sum')
-            keep = ~(((advs * (g_lp - old_g_lp)) > 0.) & (g_kl > self.kl_threshold))
+            r_kl = reduce(kl_divergence(self.actor.build_dist(old_r_l, old_r_s), r_dist), 'b a -> b', 'sum')
+            keep = ~(((advs * (r_lp - old_r_lp)) > 0.) & (r_kl > self.kl_threshold))
 
-        g_surr = compute_ppo_surrogate(
-            g_lp, old_g_lp, advs,
+        r_surr = compute_ppo_surrogate(
+            r_lp, old_r_lp, advs,
             eps_clip = self.eps_clip, dual_clip = self.dual_clip, dual_clip_threshold = self.dual_clip_threshold,
             use_spo = self.use_spo, log_ratio_clamp = self.log_ratio_clamp,
         )
-        g_loss = masked_mean(g_surr, keep)
+        r_loss = masked_mean(r_surr, keep)
 
-        if self.gaussian_entropy_coef > 0.:
-            g_loss = g_loss - self.gaussian_entropy_coef * reduce(g_dist.entropy(), 'b a -> b', 'sum').mean()
+        if self.readout_entropy_coef > 0.:
+            r_loss = r_loss - self.readout_entropy_coef * reduce(r_dist.entropy(), 'b a -> b', 'sum').mean()
 
         if self.oob_mean_weight > 0.:
-            oob = reduce((g_dist.loc - torch.clamp(g_dist.loc, self.action_low, self.action_high)).square(), 'b a -> b', 'sum')
-            g_loss = g_loss + self.oob_mean_weight * oob.mean()
+            oob = reduce(self.actor.oob_mean_loss(r_dist), 'b a -> b', 'sum')
+            r_loss = r_loss + self.oob_mean_weight * oob.mean()
 
-        return g_loss, g_kl.mean(), g_dist.scale.mean()
+        return r_loss, r_kl.mean(), r_scale.mean()
 
     @torch.no_grad()
     def _prepare_fpo_tensors(self, states, actions):
@@ -607,13 +635,14 @@ class HybridGaussianFPO(Module):
 
         use_fpo = self.fpo_weight > 0. or self.reflow_weight > 0.
         with torch.no_grad():
-            if self.lock_analytical_std:
-                ema_std = self.ema_actor.gaussian_dist(state = flat_states, detach_features = True).scale
-                old_g = self.actor.gaussian_dist(state = flat_states, detach_features = True, fixed_std = ema_std)
+            if self.lock_analytical_scale:
+                _, ema_scale = self.actor.extract_params(self.ema_actor.dist(state = flat_states, detach_features = True))
+                old_r = self.actor.dist(state = flat_states, detach_features = True, fixed_scale = ema_scale)
             else:
-                old_g = self.actor.gaussian_dist(state = flat_states, detach_features = True)
-            old_g_lp = reduce(old_g.log_prob(flat_actions), 'b a -> b', 'sum')
-            actor_tensors = [flat_states, flat_actions, flat_advs, old_g_lp, old_g.loc, old_g.scale]
+                old_r = self.actor.dist(state = flat_states, detach_features = True)
+            old_r_lp = reduce(old_r.log_prob(flat_actions), 'b a -> b', 'sum')
+            old_r_l, old_r_s = self.actor.extract_params(old_r)
+            actor_tensors = [flat_states, flat_actions, flat_advs, old_r_lp, old_r_l, old_r_s]
             if use_fpo:
                 actor_tensors.extend(self._prepare_fpo_tensors(flat_states, flat_actions))
 
@@ -621,7 +650,7 @@ class HybridGaussianFPO(Module):
         use_bc_reg = exists(bc_dataset) and len(bc_dataset) > 0 and self.bc_reg_weight > 0.
         bc_iter = cycle_dl(DataLoader(bc_dataset, batch_size = min(self.minibatch_size, len(bc_dataset)), shuffle = True)) if use_bc_reg else None
 
-        stats = dict(g_loss = 0., flow_loss = 0., g_kl = 0., g_std = 0.)
+        stats = dict(r_loss = 0., flow_loss = 0., r_kl = 0., r_scale = 0.)
         n_steps = 0
 
         self.actor.train()
@@ -639,7 +668,7 @@ class HybridGaussianFPO(Module):
                 continue
 
             for s, a, adv, old_lp, old_l, old_s, *fpo_batch in actor_dl:
-                g_loss, g_kl, g_std = self._gaussian_rl_loss(s, a, adv, old_lp, old_l, old_s)
+                r_loss, r_kl, r_scale = self._readout_rl_loss(s, a, adv, old_lp, old_l, old_s)
 
                 flow_loss = s.new_zeros(())
                 if self.awr_flow_weight > 0.:
@@ -655,15 +684,15 @@ class HybridGaussianFPO(Module):
                     bc_s, bc_a = (t.to(self.device) for t in next(bc_iter))
                     bc_loss = self.bc_reg_weight * self.actor(bc_a, state = bc_s)
 
-                (g_loss + flow_loss + bc_loss).backward()
+                (r_loss + flow_loss + bc_loss).backward()
                 self._clip_actor_grads()
                 self.opt_actor.step()
                 self.opt_actor.zero_grad()
 
-                stats['g_loss'] += g_loss.item()
+                stats['r_loss'] += r_loss.item()
                 stats['flow_loss'] += flow_loss.item()
-                stats['g_kl'] += g_kl.item()
-                stats['g_std'] += g_std.item()
+                stats['r_kl'] += r_kl.item()
+                stats['r_scale'] += r_scale.item()
                 n_steps += 1
 
         if n_steps > 0:
@@ -700,7 +729,7 @@ def collect_lunar_heuristic_demos(env_name = 'LunarLander-v3', num_episodes = 50
     return ds, float(np.mean(ep_rewards))
 
 @torch.no_grad()
-def evaluate_policy(agent: HybridGaussianFPO, env_name = 'LunarLander-v3', num_episodes = 10, max_timesteps = 500, use_gaussian = True, deterministic = False, seed = 1000):
+def evaluate_policy(agent: HybridReadoutFPO, env_name = 'LunarLander-v3', num_episodes = 10, max_timesteps = 500, use_readout = True, deterministic = False, seed = 1000):
     env = gym.make(env_name, **make_env_kwargs(env_name))
     rewards = []
 
@@ -708,7 +737,7 @@ def evaluate_policy(agent: HybridGaussianFPO, env_name = 'LunarLander-v3', num_e
         state, _ = env.reset(seed = seed + eps if exists(seed) else None)
         cum_r = 0.
         for _ in range(max_timesteps):
-            action = agent.act(torch.from_numpy(state).float().to(agent.device), use_gaussian = use_gaussian, deterministic = deterministic)
+            action = agent.act(torch.from_numpy(state).float().to(agent.device), use_readout = use_readout, deterministic = deterministic)
             state, reward, terminated, truncated, _ = env.step(action.cpu().numpy())
             cum_r += float(reward)
             if terminated or truncated:
@@ -738,18 +767,24 @@ def main(
     eps_clip = 0.2,
     use_spo = False,
     flow_type: Literal['clean', 'velocity', 'beta'] = 'clean',
-    rollout_policy: Literal['gaussian', 'flow'] = 'gaussian',
-    analytical_variance = True,
-    lock_analytical_std = True,
-    var_probe_time = 0.75,
+    rollout_policy: Literal['readout', 'flow'] = 'readout',
+    readout_dist: Literal['gaussian', 'beta'] = 'beta',
+    analytical = True,
+    lock_analytical_scale: bool | None = None,
+    probe_time = 0.75,
+    param_hidden_dim = 64,
     init_std = 0.6,
     min_std: float | None = None,
     max_std = 1.5,
+    init_conc: float | None = None,
+    min_conc = 0.,
+    max_conc: float | None = None,
+    beta_unimodal = True,
     awr_flow_weight: float | None = None,
     awr_temp = 1.0,
     awr_adv_clip = 2.0,
     awr_max_weight = 10.0,
-    gaussian_entropy_coef = 0.001,
+    readout_entropy_coef = 0.001,
     bc_demo_episodes = 0,
     bc_demo_noise = 0.,
     bc_steps = 500,
@@ -761,7 +796,7 @@ def main(
     seed = 0,
     cpu = False,
     save_every = 100,
-    save_path = './gaussian_fpo.pt',
+    save_path = './readout_fpo.pt',
     metrics_path: str | None = None,
     load = False,
 ):
@@ -779,17 +814,19 @@ def main(
     num_actions = envs.single_action_space.shape[0]
     bounds = (torch.from_numpy(envs.single_action_space.low).float(), torch.from_numpy(envs.single_action_space.high).float())
 
-    agent = HybridGaussianFPO(
+    agent = HybridReadoutFPO(
         state_dim, num_actions,
         actor_hidden_dim = actor_hidden_dim, critic_hidden_dim = critic_hidden_dim,
         critic_mlp_depth = critic_mlp_depth, critic_pred_num_bins = critic_pred_num_bins,
         epochs = epochs, minibatch_size = minibatch_size, optimizer = optimizer, lr = lr,
         eps_clip = eps_clip, use_spo = use_spo, bounds = bounds,
         actor_flow_timesteps = actor_flow_timesteps, flow_type = flow_type, rollout_policy = rollout_policy,
-        analytical_variance = analytical_variance, lock_analytical_std = lock_analytical_std,
-        var_probe_time = var_probe_time, init_std = init_std, min_std = min_std, max_std = max_std,
+        readout_dist = readout_dist, analytical = analytical, lock_analytical_scale = lock_analytical_scale,
+        probe_time = probe_time, param_hidden_dim = param_hidden_dim,
+        init_std = init_std, min_std = min_std, max_std = max_std,
+        init_conc = init_conc, min_conc = min_conc, max_conc = max_conc, beta_unimodal = beta_unimodal,
         awr_flow_weight = awr_flow_weight, awr_temp = awr_temp, awr_adv_clip = awr_adv_clip, awr_max_weight = awr_max_weight,
-        gaussian_entropy_coef = gaussian_entropy_coef, bc_reg_weight = bc_reg_weight, save_path = save_path,
+        readout_entropy_coef = readout_entropy_coef, bc_reg_weight = bc_reg_weight, save_path = save_path,
     ).to(device)
 
     if load:
@@ -810,6 +847,7 @@ def main(
     past_actions = torch.zeros((num_envs, num_actions), device = device)
     ep_ret = np.zeros(num_envs, dtype = np.float64)
     total_env_steps, metrics_log = 0, []
+    scale_label = 'conc' if readout_dist == 'beta' else 'std'
 
     for upd in tqdm(range(1, num_updates + 1), desc = 'updates'):
         states_buf = torch.zeros((horizon, num_envs, state_dim), device = device)
@@ -869,14 +907,14 @@ def main(
         if finished_rewards:
             mean_r, max_r = float(np.mean(finished_rewards)), float(np.max(finished_rewards))
             record['mean_reward'], record['max_reward'] = mean_r, max_r
-            tag = 'critic-warmup' if not update_actor else f'g_kl: {stats["g_kl"]:.4f} | g_std: {stats["g_std"]:.2f}'
-            print(f'[update {upd} | {total_env_steps} steps] mean: {mean_r:.1f} | max: {max_r:.1f} | g_loss: {stats["g_loss"]:.3f} | flow: {stats["flow_loss"]:.3f} | {tag}', flush = True)
+            tag = 'critic-warmup' if not update_actor else f'kl: {stats["r_kl"]:.4f} | {scale_label}: {stats["r_scale"]:.2f}'
+            print(f'[update {upd} | {total_env_steps} steps] mean: {mean_r:.1f} | max: {max_r:.1f} | r_loss: {stats["r_loss"]:.3f} | flow: {stats["flow_loss"]:.3f} | {tag}', flush = True)
 
         if eval_episodes > 0 and eval_every_updates > 0 and divisible_by(upd, eval_every_updates):
-            eval_g = evaluate_policy(agent, env_name, eval_episodes, max_timesteps, use_gaussian = True, deterministic = eval_deterministic)
-            eval_f = evaluate_policy(agent, env_name, eval_episodes, max_timesteps, use_gaussian = False, deterministic = eval_deterministic)
-            record['eval_gauss'], record['eval_flow'] = eval_g, eval_f
-            print(f'[eval @ {total_env_steps} steps] gaussian: {eval_g:.1f} | flow ({actor_flow_timesteps} steps): {eval_f:.1f}', flush = True)
+            eval_r = evaluate_policy(agent, env_name, eval_episodes, max_timesteps, use_readout = True, deterministic = eval_deterministic)
+            eval_f = evaluate_policy(agent, env_name, eval_episodes, max_timesteps, use_readout = False, deterministic = eval_deterministic)
+            record['eval_readout'], record['eval_flow'] = eval_r, eval_f
+            print(f'[eval @ {total_env_steps} steps] {readout_dist}: {eval_r:.1f} | flow ({actor_flow_timesteps} steps): {eval_f:.1f}', flush = True)
 
         metrics_log.append(record)
         if exists(metrics_path):
