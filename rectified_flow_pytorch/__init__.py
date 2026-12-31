@@ -37,6 +37,12 @@ from rectified_flow_pytorch.xm_wrapper import XMWrapper, sample_antithetic_noise
 
 from rectified_flow_pytorch.xm_refinement_wrapper import XMRefinementWrapper, XMRefinementInfo
 
+from rectified_flow_pytorch.gaussian_readout_wrapper import (
+    GaussianReadoutWrapper,
+    GaussianReadoutHead,
+    CensoredNormal
+)
+
 from rectified_flow_pytorch.patch_zscore import PatchZScore, PatchZScoreFlow
 
 from rectified_flow_pytorch.welford_normalizer import WelfordNormalizer

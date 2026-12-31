@@ -69,7 +69,7 @@ class XMWrapper(Module):
         self.noise_kwarg = noise_kwarg
         self.sample_times_fn = sample_times_fn
 
-        self.forward_params = signature(flow_model.forward).parameters
+        self.forward_params = frozenset(signature(flow_model.forward).parameters)
         self.has_loss_reduction = 'loss_reduction' in self.forward_params
         self.accepts_noise = exists(noise_kwarg) and noise_kwarg in self.forward_params
 
