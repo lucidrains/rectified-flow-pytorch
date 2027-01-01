@@ -39,9 +39,10 @@ from rectified_flow_pytorch.xm_refinement_wrapper import XMRefinementWrapper, XM
 
 from rectified_flow_pytorch.dist_readout_wrapper import (
     DistReadoutWrapper,
-    DistReadoutHead,
-    GaussianReadoutHead,
-    BetaReadoutHead,
+    ReadoutHead,
+    ReadoutDist,
+    GaussianReadout,
+    BetaReadout,
     CensoredNormal,
     beta_conc_to_snr,
     beta_snr_to_conc,
